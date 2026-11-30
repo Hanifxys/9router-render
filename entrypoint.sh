@@ -6,27 +6,30 @@ mkdir -p "${DATA_DIR}" /home/node/.tailscale
 # 1. Restore persistent DB/OAuth state from Private HF Dataset
 python3 /app/sync_state.py restore || true
 
-# 2. Start Tailscale in unprivileged userspace-networking mode (if TAILSCALE_AUTHKEY is set)
+# 2. Start Tailscale in a NON-BLOCKING background subshell AFTER 9Router binds $PORT
+# Prevents Render port scanner from probing tailscaled PeerAPI or blocking 9Router boot
 if [ -n "${TAILSCALE_AUTHKEY}" ]; then
-  echo "[tailscale] Starting tailscaled in userspace-networking mode..."
-  tailscaled \
-    --tun=userspace-networking \
-    --state=/home/node/.tailscale/tailscaled.state \
-    --socket=/tmp/tailscaled.sock \
-    --socks5-server=127.0.0.1:1055 \
-    --outbound-http-proxy-listen=127.0.0.1:1055 &
-  TS_PID=$!
-  sleep 2
-  tailscale --socket=/tmp/tailscaled.sock up \
-    --authkey="${TAILSCALE_AUTHKEY}" \
-    --hostname="${TAILSCALE_HOSTNAME:-9router-render}" \
-    --accept-routes || echo "[tailscale] up warning (check authkey)"
-  # Expose local 9router port over private Tailscale Serve if enabled
-  tailscale --socket=/tmp/tailscaled.sock serve --bg "${PORT:-10000}" 2>/dev/null || true
-  echo "[tailscale] IP: $(tailscale --socket=/tmp/tailscaled.sock ip -4 2>/dev/null || echo pending)"
+  (
+    sleep 6
+    echo "[tailscale] Starting tailscaled in userspace-networking mode..."
+    tailscaled \
+      --tun=userspace-networking \
+      --state=/home/node/.tailscale/tailscaled.state \
+      --socket=/tmp/tailscaled.sock \
+      --socks5-server=127.0.0.1:1055 \
+      --outbound-http-proxy-listen=127.0.0.1:1055 >/tmp/tailscaled.log 2>&1 &
+    sleep 3
+    tailscale --socket=/tmp/tailscaled.sock up \
+      --timeout=20s \
+      --authkey="${TAILSCALE_AUTHKEY}" \
+      --hostname="${TAILSCALE_HOSTNAME:-9router-render}" \
+      --accept-routes || echo "[tailscale] up warning (check TAILSCALE_AUTHKEY)"
+    tailscale --socket=/tmp/tailscaled.sock serve --bg "${PORT:-10000}" >/dev/null 2>&1 || true
+    echo "[tailscale] Connected IP: $(tailscale --socket=/tmp/tailscaled.sock ip -4 2>/dev/null || echo pending)"
+  ) &
 fi
 
-# 3. Start Cloudflare Tunnel (Named Tunnel via CLOUDFLARE_TUNNEL_TOKEN or Quick Tunnel via ENABLE_QUICK_TUNNEL=true)
+# 3. Start Cloudflare Tunnel in background (Named or Quick Tunnel)
 if [ -n "${CLOUDFLARE_TUNNEL_TOKEN}" ]; then
   echo "[cloudflared] Starting Named Cloudflare Tunnel..."
   cloudflared tunnel --no-autoupdate run --token "${CLOUDFLARE_TUNNEL_TOKEN}" &
@@ -52,10 +55,9 @@ cleanup() {
   [ -n "${TG_PID}" ] && kill "${TG_PID}" 2>/dev/null || true
   [ -n "${WATCH_PID}" ] && kill "${WATCH_PID}" 2>/dev/null || true
   [ -n "${CF_PID}" ] && kill "${CF_PID}" 2>/dev/null || true
-  [ -n "${TS_PID}" ] && kill "${TS_PID}" 2>/dev/null || true
   exit 0
 }
 trap cleanup TERM INT
 
-# 7. Start 9Router on Render's dynamic $PORT (default 10000)
+# 7. Start 9Router IMMEDIATELY on Render's dynamic $PORT (default 10000)
 exec 9router -H 0.0.0.0 -p "${PORT:-10000}" -n -l --skip-update
