@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: 9router-private-gateway
+    runtime: docker
+    plan: free
+    region: singapore
+    autoDeploy: true
+    healthCheckPath: /login
+    envVars:
+      - key: HF_TOKEN
+        sync: false
+      - key: HF_DATASET_REPO
+        value: kaka8ljnnnnnnn/9router-state-private
+      - key: SYNC_INTERVAL_SECONDS
+        value: "300"
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=320"
