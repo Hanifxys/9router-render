@@ -94,7 +94,7 @@ def ask_9router(chat_id: int, user_text: str) -> str:
 def run_bench(chat_id: int) -> None:
     headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
     lines = ["Live 9Router Latency Benchmark:"]
-    for m in ("frontier-planner", "worker-fast", "ag/gemini-4-neon-low"):
+    for m in ("frontier-planner", "worker-fast", "ag/gemini-4-hydrogen-low"):
         t0 = time.perf_counter()
         try:
             resp = http_json(
@@ -137,7 +137,7 @@ def handle_message(msg: dict) -> None:
             f"Commands:\n"
             f"/planner - frontier-planner (Claude 5.5 / Carbon)\n"
             f"/fast - worker-fast (Neon / DeepSeek / Hydrogen)\n"
-            f"/turbo - ag/gemini-4-neon-low (lowest latency)\n"
+            f"/turbo - ag/gemini-4-hydrogen-low (21.9 tok/s fast)\n"
             f"/model <name> - Switch to any model/combo\n"
             f"/bench - Run live latency test\n"
             f"/reset - Clear chat context\n"
@@ -159,8 +159,8 @@ def handle_message(msg: dict) -> None:
 
     if text == "/turbo":
         with state_lock:
-            chat_models[chat_id] = "ag/gemini-4-neon-low"
-        send_message(chat_id, "Switched model -> ag/gemini-4-neon-low (ultra-fast)")
+            chat_models[chat_id] = "ag/gemini-4-hydrogen-low"
+        send_message(chat_id, "Switched model -> ag/gemini-4-hydrogen-low (ultra-fast)")
         return
 
     if text == "/bench":
