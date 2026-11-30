@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from huggingface_hub import HfApi, snapshot_download
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/home/user/data/9router"))
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/home/node/.9router"))
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 HF_DATASET_REPO = os.environ.get("HF_DATASET_REPO", "").strip()
 SYNC_INTERVAL = int(os.environ.get("SYNC_INTERVAL_SECONDS", "300"))
