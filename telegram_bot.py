@@ -9,23 +9,28 @@ Features:
   * Video / Video Note / GIF (ffmpeg 4 keyframes + 8kHz mono WAV)
   * Voice / Audio (ffmpeg 8kHz mono WAV fast-path)
   * Rich Documents (.pdf via pypdf, .docx/.xlsx XML extraction, code/.nomad/.hcl/.log) WITH full agentic tools enabled
-- Autonomous Tool-Calling (13 native tools, zero extra Node RAM):
+- Autonomous Tool-Calling (16 native tools, zero extra Node RAM):
   ops_search, graphify_tool, render_diagram, skill_tool, soul_memory_tool,
-  workspace_list/search/read_file, jira_api, confluence_api, gitlab_api, git_exec, sandbox_exec
+  workspace_list/search/read_file, jira_api, confluence_api, gitlab_api, git_exec,
+  sandbox_exec, web_search, read_web_or_social, summarize_video_or_youtube
 - Instant Hot-Reload (/update) & Workspace Refresh (/syncworkspace)
 """
 import base64
 import html
+import importlib.util
 import io
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
@@ -43,7 +48,7 @@ ROUTER_BASE = f"http://127.0.0.1:{ROUTER_PORT}/v1"
 ROUTER_API_KEY = os.environ.get("ROUTER_API_KEY", "").strip()
 DEFAULT_MODEL = os.environ.get("TELEGRAM_DEFAULT_MODEL", "ag/gemini-4-neon-low").strip() or "ag/gemini-4-neon-low"
 MAX_HISTORY = 16
-MAX_TOOL_ITERATIONS = 8
+MAX_TOOL_ITERATIONS = 14
 
 SANDBOX_DIR = Path(os.environ.get("SANDBOX_DIR", "/home/node/sandbox"))
 SANDBOX_LOGS = SANDBOX_DIR / "logs"
@@ -480,6 +485,593 @@ def tool_sandbox_exec(command: str) -> str:
     return f"exit={proc.returncode}\n{(out.strip() or '(no output)')[:5500]}"
 
 
+# ---------------------------------------------------------------------------
+# Web Search, Web/Social Reader, & YouTube/Video Summarizer (Pure Stdlib + yt-dlp)
+# ---------------------------------------------------------------------------
+
+_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def _http_get_text(url: str, headers: dict | None = None, timeout: int = 15, max_bytes: int = 1_500_000) -> tuple[int, str, str]:
+    req_headers = {"User-Agent": _WEB_UA, "Accept": "text/html,application/xhtml+xml,application/json,application/xml;q=0.9,*/*;q=0.8"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes)
+            return resp.status, resp.geturl(), raw.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        err_body = e.read(16384).decode("utf-8", errors="replace")
+        return e.code, url, err_body
+    except Exception as exc:
+        return 0, url, str(exc)
+
+
+def _strip_html_readable(raw_html: str) -> str:
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.I | re.DOTALL)
+    title = html.unescape(re.sub(r"\s+", " ", title_m.group(1))).strip() if title_m else ""
+    cleaned = re.sub(r"<(script|style|noscript|svg|header|footer|nav|aside)[^>]*>.*?</\1>", " ", raw_html, flags=re.I | re.DOTALL)
+    cleaned = re.sub(r"</?(p|div|br|li|h[1-6]|tr|section|article|blockquote)[^>]*>", "\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html.unescape(cleaned)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+    lines = [ln for ln in lines if ln]
+    body = "\n".join(lines)
+    return (f"Title: {title}\n\n{body}" if title else body)[:14000]
+
+
+def _normalize_url(raw_url: str) -> str:
+    s = (raw_url or "").strip()
+    m = re.search(r"https?://[^\s<>\"'\)\]]+", s)
+    if m:
+        return m.group(0).rstrip(".,;:")
+    if s and "." in s and not s.startswith(("http://", "https://")):
+        return "https://" + s
+    return s
+
+
+def _fetch_bing_news_rss(query: str, max_items: int = 6) -> list[dict]:
+    rss_url = f"https://www.bing.com/news/search?q={urllib.parse.quote_plus(query)}&format=rss"
+    status, _, xml_text = _http_get_text(rss_url, headers={"Accept": "application/rss+xml, application/xml"}, timeout=12)
+    if status != 200 or "<item" not in xml_text:
+        return []
+    items = []
+    try:
+        root = ET.fromstring(xml_text)
+        for item in root.findall("./channel/item")[:max_items]:
+            title = (item.findtext("title") or "").strip()
+            raw_link = (item.findtext("link") or "").strip()
+            target_url = raw_link
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(raw_link).query)
+            if qs.get("url"):
+                target_url = qs["url"][0]
+            pub = (item.findtext("pubDate") or "").strip()
+            desc = html.unescape(re.sub(r"<[^>]+>", "", (item.findtext("description") or ""))).strip()
+            if title and target_url.startswith("http"):
+                items.append({"title": title, "url": target_url, "source": "Bing News", "date": pub, "snippet": desc[:260]})
+    except Exception:
+        pass
+    return items
+
+
+def _fetch_google_news_rss(query: str, hl: str = "id", gl: str = "ID", max_items: int = 6) -> list[dict]:
+    ceid = f"{gl}:{hl.split('-')[0]}"
+    rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(query)}&hl={hl}&gl={gl}&ceid={ceid}"
+    status, _, xml_text = _http_get_text(rss_url, headers={"Accept": "application/rss+xml, application/xml"}, timeout=12)
+    if status != 200 or "<item" not in xml_text:
+        return []
+    items = []
+    try:
+        root = ET.fromstring(xml_text)
+        for item in root.findall("./channel/item")[:max_items]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            pub = (item.findtext("pubDate") or "").strip()
+            src_el = item.find("source")
+            src_name = (src_el.text or "").strip() if src_el is not None else "Google News"
+            if title and link:
+                items.append({"title": title, "url": link, "source": src_name, "date": pub, "snippet": ""})
+    except Exception:
+        pass
+    return items
+
+
+def _fetch_ddg_html(query: str, max_items: int = 6) -> list[dict]:
+    ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(query)}"
+    status, _, body = _http_get_text(ddg_url, timeout=12)
+    low = body.lower()
+    if status != 200 or "anomaly-modal" in low or "g-recaptcha" in low or "cf-turnstile" in low:
+        return []
+    links = re.findall(r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', body, flags=re.I | re.S)
+    snippets = re.findall(r'<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>', body, flags=re.I | re.S)
+    results = []
+    for idx, (href, raw_title) in enumerate(links[:max_items]):
+        target = html.unescape(href)
+        if "uddg=" in target:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(target).query)
+            if "uddg" in qs and qs["uddg"]:
+                target = qs["uddg"][0]
+        elif target.startswith("//"):
+            target = "https:" + target
+        title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+        snip = html.unescape(re.sub(r"<[^>]+>", "", snippets[idx])).strip() if idx < len(snippets) else ""
+        if title and target.startswith("http"):
+            results.append({"title": title, "url": target, "source": "Web", "date": "", "snippet": snip})
+    return results
+
+
+def _fetch_wikipedia_opensearch(query: str, lang: str = "id", limit: int = 4) -> list[dict]:
+    api = f"https://{lang}.wikipedia.org/w/api.php?action=opensearch&search={urllib.parse.quote_plus(query)}&limit={limit}&format=json"
+    status, _, raw = _http_get_text(api, headers={"User-Agent": "9RouterBot/2.0 (Telegram Agent)"}, timeout=8)
+    if status != 200:
+        return []
+    try:
+        arr = json.loads(raw)
+        titles, descs, urls = arr[1], arr[2], arr[3]
+        return [
+            {"title": t, "url": u, "source": f"Wikipedia ({lang})", "date": "", "snippet": d}
+            for t, d, u in zip(titles, descs, urls) if u
+        ]
+    except Exception:
+        return []
+
+
+def tool_web_search(query: str, max_results: int = 8) -> str:
+    q = (query or "").strip()
+    if not q:
+        return "Error: query pencarian kosong."
+    limit = max(1, min(12, int(max_results or 8)))
+
+    combined: list[dict] = []
+    seen_urls: set[str] = set()
+
+    def _add(rows: list[dict]) -> None:
+        for r in rows:
+            u = r.get("url", "")
+            if u and u not in seen_urls and len(combined) < limit:
+                seen_urls.add(u)
+                combined.append(r)
+
+    _add(_fetch_bing_news_rss(q, max_items=min(limit, 5)))
+    _add(_fetch_ddg_html(q, max_items=min(limit, 6)))
+    if len(combined) < 4:
+        _add(_fetch_google_news_rss(q, hl="id", gl="ID", max_items=min(limit, 4)))
+    if len(combined) < 4:
+        _add(_fetch_google_news_rss(q, hl="en-US", gl="US", max_items=min(limit, 4)))
+    if len(combined) < 3:
+        _add(_fetch_wikipedia_opensearch(q, lang="id", limit=3))
+        _add(_fetch_wikipedia_opensearch(q, lang="en", limit=3))
+
+    if not combined:
+        return f"Tidak ditemukan hasil web untuk query: '{q}'. Coba kata kunci yang lebih singkat atau langsung kirim URL spesifik."
+
+    lines = [f"Hasil Pencarian Web/Google untuk: '{q}' ({len(combined)} hasil):\n"]
+    for i, item in enumerate(combined, start=1):
+        meta = " | ".join(x for x in (item.get("source"), item.get("date")) if x)
+        lines.append(f"{i}. {item['title']}")
+        if meta:
+            lines.append(f"   Sumber: {meta}")
+        lines.append(f"   URL: {item['url']}")
+        if item.get("snippet"):
+            lines.append(f"   Cuplikan: {item['snippet'][:280]}")
+    lines.append("\nTip: Gunakan tool `read_web_or_social` pada URL di atas untuk membaca isi lengkap artikel, atau `summarize_video_or_youtube` jika URL-nya video/YouTube.")
+    return "\n".join(lines)[:6500]
+
+
+def _fetch_fxtwitter(url: str) -> dict | None:
+    m = re.search(r"(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com)/([^/]+)/status/(\d+)", url, flags=re.I)
+    if not m:
+        return None
+    user, status_id = m.group(1) or "i", m.group(2)
+
+    for api_base in (f"https://api.fxtwitter.com/{user}/status/{status_id}", f"https://api.vxtwitter.com/{user}/status/{status_id}"):
+        status, _, body = _http_get_text(api_base, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"}, timeout=15)
+        if status != 200 or not body.strip().startswith("{"):
+            continue
+        try:
+            data = json.loads(body)
+        except Exception:
+            continue
+
+        if "tweet" in data and isinstance(data["tweet"], dict):
+            tw = data["tweet"]
+            author = tw.get("author") or {}
+            media = tw.get("media") or {}
+            videos = [v.get("url") for v in (media.get("videos") or []) if v.get("url")]
+            photos = [p.get("url") for p in (media.get("photos") or []) if p.get("url")]
+            art = tw.get("article") or {}
+            art_blocks = []
+            for blk in ((art.get("content") or {}).get("blocks") or []):
+                txt = (blk.get("text") or "").strip()
+                if txt:
+                    art_blocks.append(txt)
+            quote = tw.get("quote") or {}
+            q_media = quote.get("media") or {}
+            if not videos and q_media:
+                videos = [v.get("url") for v in (q_media.get("videos") or []) if v.get("url")]
+            return {
+                "author": author.get("name") or user,
+                "handle": author.get("screen_name") or user,
+                "created_at": tw.get("created_at", ""),
+                "text": tw.get("text", ""),
+                "article_title": art.get("title", ""),
+                "article_text": "\n".join(art_blocks) or art.get("preview_text", ""),
+                "quote_text": quote.get("text", ""),
+                "videos": videos,
+                "photos": photos,
+                "likes": tw.get("likes", 0),
+                "retweets": tw.get("retweets", 0),
+            }
+
+        if "user_screen_name" in data or "text" in data:
+            videos = [m_item.get("url") for m_item in (data.get("media_extended") or []) if m_item.get("type") in ("video", "gif") and m_item.get("url")]
+            photos = [m_item.get("url") for m_item in (data.get("media_extended") or []) if m_item.get("type") == "image" and m_item.get("url")]
+            return {
+                "author": data.get("user_name") or user,
+                "handle": data.get("user_screen_name") or user,
+                "created_at": data.get("date", ""),
+                "text": data.get("text", ""),
+                "article_title": "",
+                "article_text": "",
+                "quote_text": (data.get("qrt") or {}).get("text", ""),
+                "videos": videos,
+                "photos": photos,
+                "likes": data.get("likes", 0),
+                "retweets": data.get("retweets", 0),
+            }
+    return None
+
+
+def _read_reddit_json(url: str) -> str | None:
+    parsed = urllib.parse.urlparse(url)
+    clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/") + ".json?limit=15"
+    status, _, body = _http_get_text(clean, headers={"User-Agent": "9RouterAgent/2.0 (Telegram Reader)", "Accept": "application/json"}, timeout=15)
+    if status != 200 or not body.strip().startswith("["):
+        return None
+    try:
+        arr = json.loads(body)
+        post = arr[0]["data"]["children"][0]["data"]
+        lines = [
+            f"Reddit r/{post.get('subreddit', '')} | u/{post.get('author', '')} (Score: {post.get('score', 0)})",
+            f"Title: {post.get('title', '')}",
+        ]
+        if post.get("selftext"):
+            lines.append(f"\nBody:\n{post['selftext'][:6000]}")
+        if post.get("url_overridden_by_dest"):
+            lines.append(f"Linked URL: {post['url_overridden_by_dest']}")
+        rvid = ((post.get("media") or {}).get("reddit_video") or {}).get("fallback_url")
+        if rvid:
+            lines.append(f"Direct Video URL: {rvid}")
+        comments = []
+        for c in (arr[1]["data"]["children"][:10] if len(arr) > 1 else []):
+            cd = c.get("data") or {}
+            if cd.get("body"):
+                comments.append(f"- u/{cd.get('author', '?')} ({cd.get('score', 0)}): {cd['body'][:450]}")
+        if comments:
+            lines.append("\nTop Comments:\n" + "\n".join(comments))
+        return "\n".join(lines)[:12000]
+    except Exception:
+        return None
+
+
+def tool_read_web_or_social(url: str) -> str:
+    clean_url = _normalize_url(url)
+    if not clean_url.startswith("http"):
+        return f"URL tidak valid: {url}"
+
+    host = urllib.parse.urlparse(clean_url).netloc.lower()
+    path_low = urllib.parse.urlparse(clean_url).path.lower()
+
+    if any(d in host for d in ("youtube.com", "youtu.be", "youtube-nocookie.com")):
+        return tool_summarize_video_or_youtube(clean_url)
+
+    if "video.twimg.com" in host or path_low.endswith((".mp4", ".webm", ".mov", ".m3u8")):
+        return tool_summarize_video_or_youtube(clean_url)
+
+    if any(d in host for d in ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com")):
+        tw = _fetch_fxtwitter(clean_url)
+        if tw:
+            parts = [
+                f"Postingan X oleh {tw['author']} (@{tw['handle']}) | {tw['created_at']} | Likes: {tw['likes']} | Reposts: {tw['retweets']}",
+                f"\nTeks:\n{tw['text'] or '(tanpa teks)'}",
+            ]
+            if tw.get("article_title") or tw.get("article_text"):
+                parts.append(f"\n[X Article: {tw.get('article_title')}]\n{tw.get('article_text', '')[:7000]}")
+            if tw.get("quote_text"):
+                parts.append(f"\n[Quoted Post]\n{tw['quote_text']}")
+            if tw.get("videos"):
+                parts.append("\nVideo terlampir:\n" + "\n".join(tw["videos"]) + "\n(Jika user ingin tahu isi videonya, langsung panggil `summarize_video_or_youtube` pada URL video di atas.)")
+            if tw.get("photos"):
+                parts.append("\nFoto terlampir:\n" + "\n".join(tw["photos"]))
+            return "\n".join(parts)[:12000]
+
+    if "reddit.com" in host:
+        red = _read_reddit_json(clean_url)
+        if red:
+            return red
+
+    # Primary clean markdown extraction via r.jina.ai
+    jina_url = f"https://r.jina.ai/{clean_url}"
+    st, _, jina_body = _http_get_text(jina_url, headers={"Accept": "text/markdown, text/plain", "X-Return-Format": "markdown"}, timeout=22)
+    low_j = jina_body.lower()
+    if st == 200 and len(jina_body.strip()) >= 180 and not any(g in low_j[:1200] for g in ("verify you are human", "just a moment...", "enable javascript and cookies")):
+        return f"URL: {clean_url}\n\n{jina_body.strip()[:12000]}"
+
+    # Direct HTML fetch fallback
+    st2, final_url, html_body = _http_get_text(clean_url, timeout=15)
+    if st2 == 0:
+        return f"Gagal menghubungi {clean_url}: {html_body[:300]}"
+    if st2 in (401, 403, 429):
+        return f"Akses ke {clean_url} diblokir oleh situs tujuan (HTTP {st2} / proteksi anti-bot). Situs tersebut tidak mengizinkan pengambilan konten otomatis."
+    if st2 >= 400:
+        return f"Gagal membuka {clean_url}: HTTP {st2}"
+    low_h = html_body.lower()
+    if any(g in low_h[:2500] for g in ("cf-turnstile", "g-recaptcha", "verify you are human", "just a moment...")):
+        return f"Situs {clean_url} memunculkan verifikasi anti-bot/CAPTCHA sehingga konten tidak bisa diambil otomatis."
+    return f"URL: {final_url}\n\n{_strip_html_readable(html_body)[:12000]}"
+
+
+def _extract_youtube_id(url: str) -> str | None:
+    patterns = (
+        r"(?:youtube\.com/watch\?.*?v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/live/|youtube\.com/embed/)([A-Za-z0-9_-]{11})",
+    )
+    for pat in patterns:
+        m = re.search(pat, url)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _fetch_youtube_transcript(video_id: str) -> str | None:
+    if importlib.util.find_spec("youtube_transcript_api") is None:
+        return None
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+        entries = None
+        if hasattr(YouTubeTranscriptApi, "list"):
+            api = YouTubeTranscriptApi()
+            tlist = api.list(video_id)
+            picked = None
+            try:
+                picked = tlist.find_transcript(["id", "en"])
+            except Exception:
+                for tr in tlist:
+                    picked = tr
+                    break
+            if picked is not None:
+                entries = list(picked.fetch())
+        else:
+            try:
+                entries = YouTubeTranscriptApi.get_transcript(video_id, languages=["id", "en"])
+            except Exception:
+                tlist = YouTubeTranscriptApi.list_transcripts(video_id)
+                for tr in tlist:
+                    entries = tr.fetch()
+                    break
+
+        if not entries:
+            return None
+        lines = []
+        last_bucket = -60
+        for item in entries:
+            txt = (getattr(item, "text", None) if not isinstance(item, dict) else item.get("text")) or ""
+            start = float((getattr(item, "start", 0) if not isinstance(item, dict) else item.get("start", 0)) or 0)
+            txt = re.sub(r"\s+", " ", html.unescape(txt)).strip()
+            if not txt:
+                continue
+            if start - last_bucket >= 45:
+                mm, ss = divmod(int(start), 60)
+                lines.append(f"\n[{mm:02d}:{ss:02d}] {txt}")
+                last_bucket = int(start)
+            else:
+                lines.append(txt)
+        joined = " ".join(lines).replace(" \n[", "\n[").strip()
+        return joined[:14000] if len(joined) >= 40 else None
+    except Exception:
+        return None
+
+
+def _parse_srt_or_vtt(raw_text: str) -> str:
+    cleaned_lines = []
+    seen = set()
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s or s.isdigit() or "-->" in s or s.startswith(("WEBVTT", "Kind:", "Language:")):
+            continue
+        s = re.sub(r"<[^>]+>", "", s).strip()
+        if s and s not in seen:
+            seen.add(s)
+            cleaned_lines.append(s)
+    return " ".join(cleaned_lines)[:14000]
+
+
+def _internal_multimodal_summarize(prompt_text: str, frames: list[bytes], wav_bytes: bytes | None) -> str:
+    headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
+    content: list[dict] = [{"type": "text", "text": prompt_text}]
+    for fb in frames[:4]:
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(fb).decode('ascii')}"}})
+    if wav_bytes:
+        content.append({"type": "image_url", "image_url": {"url": f"data:audio/wav;base64,{base64.b64encode(wav_bytes).decode('ascii')}"}})
+
+    models_to_try = [DEFAULT_MODEL]
+    if "worker-fast" not in models_to_try:
+        models_to_try.append("worker-fast")
+
+    last_err = ""
+    for m in models_to_try:
+        try:
+            resp = http_json(
+                f"{ROUTER_BASE}/chat/completions",
+                payload={"model": m, "messages": [{"role": "user", "content": content}], "stream": False},
+                headers=headers,
+                timeout=120,
+            )
+            txt = ((resp.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+            if txt:
+                return txt
+        except Exception as exc:
+            last_err = str(exc)
+    return f"Gagal merangkum multimodal audio/frame video ({last_err})."
+
+
+def tool_summarize_video_or_youtube(url: str, focus: str = "") -> str:
+    clean_url = _normalize_url(url)
+    if not clean_url.startswith("http"):
+        return f"URL video tidak valid: {url}"
+    task_focus = (focus or "").strip() or "Jelaskan secara garis besar dan rangkum lengkap seluruh pembicaraan, poin penting, serta kesimpulan video ini dalam Bahasa Indonesia."
+
+    meta_notes: list[str] = []
+    media_url = clean_url
+    host = urllib.parse.urlparse(clean_url).netloc.lower()
+
+    # 1. Resolve X/Twitter status URLs to tweet context + direct video.twimg.com MP4
+    if any(d in host for d in ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com")):
+        tw = _fetch_fxtwitter(clean_url)
+        if tw:
+            meta_notes.append(f"Postingan X: {tw['author']} (@{tw['handle']}) — \"{tw['text']}\"")
+            if tw.get("videos"):
+                media_url = tw["videos"][0]
+            else:
+                art = f"\n\nArtikel X ({tw.get('article_title', '')}):\n{tw.get('article_text', '')}" if tw.get("article_text") else ""
+                return f"Postingan X ini tidak memiliki video, berikut teks lengkapnya:\n{chr(10).join(meta_notes)}{art}"[:12000]
+
+    # 2. Fast YouTube transcript path (<2s, zero video download)
+    yt_id = _extract_youtube_id(media_url)
+    if yt_id:
+        oembed_status, _, oembed_raw = _http_get_text(
+            f"https://www.youtube.com/oembed?url={urllib.parse.quote_plus(f'https://www.youtube.com/watch?v={yt_id}')}&format=json",
+            timeout=8,
+        )
+        if oembed_status == 200 and oembed_raw.strip().startswith("{"):
+            try:
+                om = json.loads(oembed_raw)
+                meta_notes.append(f"Judul YouTube: {om.get('title', '')} | Channel: {om.get('author_name', '')}")
+            except Exception:
+                pass
+        transcript = _fetch_youtube_transcript(yt_id)
+        if transcript:
+            header = "\n".join(meta_notes) if meta_notes else f"YouTube ID: {yt_id}"
+            return f"[YOUTUBE TRANSCRIPT]\n{header}\n\n{transcript}\n\n[INSTRUKSI: Langsung rangkum lengkap transkrip di atas sesuai permintaan user: {task_focus}]"[:14500]
+
+    # 3. Multimodal Audio + Visual Keyframe Extraction (yt-dlp + ffmpeg -> 9Router Gemini Vision/Audio)
+    tag = uuid.uuid4().hex[:10]
+    tmp_dir = Path(tempfile.gettempdir())
+    dl_prefix = str(tmp_dir / f"vid_sum_{tag}")
+    wav_path = tmp_dir / f"vid_aud_{tag}.wav"
+    frame_pattern = str(tmp_dir / f"vid_frm_{tag}_%d.jpg")
+    local_media: Path | None = None
+    try:
+        ytdlp_bin = shutil.which("yt-dlp") or ("/opt/venv/bin/yt-dlp" if Path("/opt/venv/bin/yt-dlp").exists() else None)
+        path_low = urllib.parse.urlparse(media_url).path.lower()
+        is_direct_media = "video.twimg.com" in media_url.lower() or path_low.endswith((".mp4", ".webm", ".mov", ".m4a", ".mp3", ".wav"))
+
+        # Try yt-dlp subtitles first on YouTube if youtube-transcript-api failed
+        if yt_id and ytdlp_bin:
+            subprocess.run(
+                [ytdlp_bin, "--skip-download", "--write-auto-subs", "--write-subs", "--sub-langs", "id.*,en.*", "--sub-format", "vtt", "--socket-timeout", "12", "-o", f"{dl_prefix}.%(ext)s", media_url],
+                capture_output=True, text=True, timeout=25,
+            )
+            for sub_file in tmp_dir.glob(f"vid_sum_{tag}*.vtt"):
+                parsed_sub = _parse_srt_or_vtt(sub_file.read_text(encoding="utf-8", errors="replace"))
+                if len(parsed_sub) >= 60:
+                    header = "\n".join(meta_notes) if meta_notes else f"YouTube ID: {yt_id}"
+                    return f"[YOUTUBE SUBTITLES]\n{header}\n\n{parsed_sub}\n\n[INSTRUKSI: Langsung rangkum lengkap subtitle di atas sesuai permintaan user: {task_focus}]"[:14500]
+
+        # Download compact MP4/audio when URL is a webpage (TikTok/IG/Reddit/captionless YouTube)
+        if not is_direct_media and ytdlp_bin:
+            subprocess.run(
+                [
+                    ytdlp_bin, "--no-playlist", "--max-filesize", "25M", "--socket-timeout", "15",
+                    "-f", "worst[ext=mp4][height>=240]/best[filesize<25M]/bestaudio[filesize<25M]/worst",
+                    "-o", f"{dl_prefix}.%(ext)s", media_url,
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            for cand in sorted(tmp_dir.glob(f"vid_sum_{tag}.*")):
+                if cand.suffix.lower() not in (".vtt", ".srt", ".part") and cand.stat().st_size > 1024:
+                    local_media = cand
+                    break
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return f"FFmpeg tidak tersedia di environment ini sehingga audio video `{media_url}` belum bisa diekstrak."
+
+        # Download direct .mp4 into temp dir so ffprobe + ffmpeg only fetch once and never drop HTTP streams
+        if local_media is None:
+            direct_dl = Path(f"{dl_prefix}.mp4")
+            try:
+                req = urllib.request.Request(media_url, headers={"User-Agent": _WEB_UA})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    if resp.status == 200:
+                        with open(direct_dl, "wb") as out_f:
+                            total = 0
+                            while total < 25 * 1024 * 1024:
+                                chunk = resp.read(256 * 1024)
+                                if not chunk:
+                                    break
+                                out_f.write(chunk)
+                                total += len(chunk)
+                        if direct_dl.stat().st_size > 2048:
+                            local_media = direct_dl
+            except Exception:
+                pass
+
+        ff_input = str(local_media) if local_media else media_url
+        dur = 60.0
+        ffprobe_bin = shutil.which("ffprobe")
+        if ffprobe_bin:
+            pr = subprocess.run(
+                [ffprobe_bin, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", ff_input],
+                capture_output=True, text=True, timeout=15,
+            )
+            try:
+                dur = max(1.0, float((pr.stdout or "60").strip()))
+            except Exception:
+                dur = 60.0
+
+        # Audio capped safely under ~3.0 MB WAV (180s @ 8kHz, or 240s @ 6kHz for longer videos)
+        sample_rate = 8000 if dur <= 185 else 6000
+        max_secs = 180 if sample_rate == 8000 else 240
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", ff_input, "-vn", "-t", str(max_secs), "-ar", str(sample_rate), "-ac", "1", str(wav_path)],
+            capture_output=True, timeout=45,
+        )
+        wav_bytes = wav_path.read_bytes() if (wav_path.exists() and wav_path.stat().st_size > 1024) else None
+
+        # Extract up to 4 visual keyframes across the video
+        fps_val = min(2.0, 4.0 / max(dur, 2.0))
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", ff_input, "-vf", f"fps={fps_val:.5f},scale='min(640,iw)':-2", "-frames:v", "4", "-q:v", "5", frame_pattern],
+            capture_output=True, timeout=30,
+        )
+        frames = []
+        for idx in range(1, 5):
+            fp = tmp_dir / f"vid_frm_{tag}_{idx}.jpg"
+            if fp.exists() and fp.stat().st_size > 0:
+                frames.append(fp.read_bytes())
+
+        if not wav_bytes and not frames:
+            return f"Tidak berhasil mengambil video/audio dari `{clean_url}` (URL mungkin kedaluwarsa, privat, atau diblokir)."
+
+        meta_str = "\n".join(meta_notes) if meta_notes else f"Video URL: {clean_url}"
+        trunc_warn = f" (catatan: audio dianalisis dari {max_secs}s pertama dari total {dur:.0f}s)" if dur > max_secs else ""
+        analysis_prompt = (
+            f"{task_focus}\n\n"
+            f"Metadata:\n{meta_str}\nDurasi: {dur:.1f} detik{trunc_warn}.\n"
+            f"Dengarkan audio dan baca teks/slide pada gambar keyframe dengan teliti, lalu tulis rangkuman yang lengkap, akurat, runtut, dan langsung ke inti dalam Bahasa Indonesia."
+        )
+        summary_text = _internal_multimodal_summarize(analysis_prompt, frames, wav_bytes)
+        return f"[VIDEO MULTIMODAL ANALYSIS COMPLETE]\n{meta_str}\nDurasi: {dur:.1f}s ({len(frames)} frames, audio={'ya' if wav_bytes else 'tidak'})\n\n{summary_text}"
+    finally:
+        wav_path.unlink(missing_ok=True)
+        for p in tmp_dir.glob(f"vid_sum_{tag}*"):
+            p.unlink(missing_ok=True)
+        for idx in range(1, 6):
+            (tmp_dir / f"vid_frm_{tag}_{idx}.jpg").unlink(missing_ok=True)
+
+
+
 OPENAI_TOOLS = [
     {
         "type": "function",
@@ -668,11 +1260,55 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "sandbox_exec",
-            "description": "Run a shell command in /home/node/sandbox.",
+            "description": "Run a shell command in /home/node/sandbox (hanya untuk coding/CLI/testing — JANGAN dipakai untuk scraping web/X/video).",
             "parameters": {
                 "type": "object",
                 "properties": {"command": {"type": "string"}},
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Cari berita terkini, artikel Google News, dan informasi web menggunakan Google News RSS + DuckDuckGo + Wikipedia.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Kata kunci pencarian Google/Web"},
+                    "max_results": {"type": "integer", "description": "Maksimal jumlah hasil (default 8)"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_web_or_social",
+            "description": "Baca isi lengkap artikel web, berita Google, dokumentasi, postingan X/Twitter (termasuk X Articles & link video), atau thread Reddit beserta komentar.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL lengkap artikel, berita, X/Twitter status, atau Reddit thread"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "summarize_video_or_youtube",
+            "description": "Ekstrak transkrip, audio ucapan, dan visual keyframe lalu rangkum isi video dalam 1 langkah! Mendukung YouTube (watch/shorts/youtu.be), video X/Twitter (x.com/... atau video.twimg.com/...mp4), TikTok, Reels, dan URL .mp4.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL YouTube, status X/Twitter, direct video .mp4 (mis. video.twimg.com), TikTok, atau Reels"},
+                    "focus": {"type": "string", "description": "Fokus rangkuman atau pertanyaan spesifik tentang isi video"},
+                },
+                "required": ["url"],
             },
         },
     },
@@ -692,6 +1328,9 @@ TOOL_STATUS_LABELS = {
     "gitlab_api": "🦊 Mengakses GitLab API...",
     "git_exec": "🔧 Menjalankan Git...",
     "sandbox_exec": "💻 Menjalankan command di Sandbox...",
+    "web_search": "🌐 Mencari artikel & info di Google/Web...",
+    "read_web_or_social": "📰 Membaca artikel / postingan medsos...",
+    "summarize_video_or_youtube": "🎬 Mengekstrak & merangkum isi video/YouTube...",
 }
 
 
@@ -727,13 +1366,19 @@ def execute_tool_call(chat_id: int, name: str, args_raw: str) -> str:
             return tool_git_exec(args.get("git_args", ""), args.get("repo_dir", ""))
         if name == "sandbox_exec":
             return tool_sandbox_exec(args.get("command", ""))
+        if name == "web_search":
+            return tool_web_search(args.get("query", ""), int(args.get("max_results", 8) or 8))
+        if name == "read_web_or_social":
+            return tool_read_web_or_social(args.get("url", ""))
+        if name == "summarize_video_or_youtube":
+            return tool_summarize_video_or_youtube(args.get("url", ""), args.get("focus", ""))
         return f"Unknown tool: {name}"
     except Exception as exc:
         return f"Tool {name} error: {exc}"
 
 
 # ---------------------------------------------------------------------------
-# 9Router Agentic Loop (SQLite Soul + Persistent History + Live Progress)
+# 9Router Agentic Loop (SQLite Soul + Persistent History + Zero Dead-End Synthesis)
 # ---------------------------------------------------------------------------
 
 def build_system_prompt() -> str:
@@ -741,13 +1386,65 @@ def build_system_prompt() -> str:
     return (
         f"{soul}\n\n"
         "[TOOLS & WORKFLOW RULES]\n"
+        "- **YouTube / Video / X Video / TikTok / Reels / .mp4:** WAJIB panggil `summarize_video_or_youtube` CUKUP 1 KALI! Jika user mengirim pertanyaan lanjutan seperti 'rangkum isi videonya' atau 'jelasin garis besar fullnya', langsung ambil URL video (`video.twimg.com`, `x.com`, `youtube.com`, `youtu.be`) dari riwayat chat sebelumnya.\n"
+        "- **Artikel Web / Berita / X Post / Reddit:** WAJIB panggil `read_web_or_social`. Jika butuh cari topik dari Google/berita dulu, panggil `web_search`.\n"
+        "- **DILARANG KERAS** memanggil `sandbox_exec` berulang kali untuk mendownload/memparsing tweet, artikel web, atau file `.mp4` — selalu gunakan `summarize_video_or_youtube` atau `read_web_or_social`!\n"
         "- Gunakan `ops_search` untuk cek konfigurasi Nomad HCL, Consul service, runbook, atau infra OET/RMS dalam <2ms.\n"
         "- Gunakan `graphify_tool` untuk melihat dependensi antar service/repo atau kirim peta interaktif (`export_html`).\n"
-        "- Gunakan `render_diagram` (type `mermaid` untuk gambar PNG, atau `drawio` untuk file `.drawio`) setiap kali user meminta desain arsitektur/flow/ERD.\n"
-        "- Gunakan `skill_tool` bila butuh panduan mendalam (incident-responder, go-programming-expert, graphify, dll.).\n"
-        "- Gunakan `soul_memory_tool` untuk menyimpan fakta penting jangka panjang atau memperbarui Soul.\n"
-        "- Gunakan `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec`, dan `sandbox_exec` untuk kerja langsung."
+        "- Gunakan `render_diagram` (`mermaid` -> PNG, atau `drawio` -> `.drawio`) setiap kali user meminta diagram arsitektur/flow/ERD.\n"
+        "- Gunakan `skill_tool`, `soul_memory_tool`, `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec`, dan `sandbox_exec` sesuai kebutuhan engineering."
     )
+
+
+def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers: dict) -> str:
+    """Guaranteed final synthesis pass with tools stripped so tool loops never dead-end."""
+    synth_instruction = (
+        "[FINAL SYNTHESIS REQUIRED] Jangan memanggil tool lagi. "
+        "Berdasarkan seluruh data dan hasil tool yang sudah dikumpulkan di atas, "
+        "berikan jawaban/rangkuman akhir yang lengkap, akurat, dan terstruktur dalam Bahasa Indonesia sekarang."
+    )
+    attempt_msgs = messages_to_send + [{"role": "user", "content": synth_instruction}]
+    try:
+        resp = http_json(
+            f"{ROUTER_BASE}/chat/completions",
+            payload={"model": model, "messages": attempt_msgs, "stream": False},
+            headers=headers,
+            timeout=180,
+        )
+        txt = ((resp.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+        if txt:
+            return txt
+    except urllib.error.HTTPError:
+        # Provider rejected orphan tool_call history without `tools` schema; flatten collected tool outputs
+        pass
+    except Exception:
+        pass
+
+    collected = []
+    for m in messages_to_send:
+        if m.get("role") == "tool" and m.get("content"):
+            collected.append(str(m["content"])[:2500])
+    user_orig = next((str(m.get("content", ""))[:800] for m in reversed(messages_to_send) if m.get("role") == "user"), "")
+    flat_prompt = (
+        f"Permintaan user: {user_orig}\n\n"
+        f"Data yang sudah dikumpulkan:\n" + "\n---\n".join(collected[-6:]) + f"\n\n{synth_instruction}"
+    )
+    try:
+        resp2 = http_json(
+            f"{ROUTER_BASE}/chat/completions",
+            payload={"model": model, "messages": [{"role": "system", "content": build_system_prompt()}, {"role": "user", "content": flat_prompt}], "stream": False},
+            headers=headers,
+            timeout=180,
+        )
+        txt2 = ((resp2.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+        if txt2:
+            return txt2
+    except Exception as exc2:
+        if collected:
+            return f"Berikut data yang berhasil dikumpulkan (kendala sintesis akhir: {exc2}):\n\n" + collected[-1][:3400]
+        return f"9Router error saat menyusun jawaban ({model}): {exc2}"
+
+    return collected[-1][:3500] if collected else "(Model tidak mengembalikan teks jawaban.)"
 
 
 def ask_9router(chat_id: int, user_content, history_summary: str | None = None, status_msg_id: int | None = None, enable_tools: bool = True) -> str:
@@ -761,6 +1458,7 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
 
     headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
     use_tools = enable_tools and not isinstance(user_content, list)
+    seen_tool_calls: dict[str, int] = {}
 
     for step in range(MAX_TOOL_ITERATIONS):
         payload = {
@@ -796,9 +1494,17 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                 fn = tc.get("function", {})
                 tname = fn.get("name", "")
                 targs = fn.get("arguments", "{}")
-                label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
-                edit_status_message(chat_id, status_msg_id, label, raw_plain=True)
-                result_str = execute_tool_call(chat_id, tname, targs)
+                sig = f"{tname}:{targs}"
+                seen_tool_calls[sig] = seen_tool_calls.get(sig, 0) + 1
+                if seen_tool_calls[sig] > 2:
+                    result_str = (
+                        f"Duplicate call blocked: `{tname}` dengan argumen persis sama sudah dijalankan 2x. "
+                        f"Gunakan hasil sebelumnya yang sudah ada di konteks dan langsung jawab user."
+                    )
+                else:
+                    label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
+                    edit_status_message(chat_id, status_msg_id, label, raw_plain=True)
+                    result_str = execute_tool_call(chat_id, tname, targs)
                 messages_to_send.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"call_{step}_{tname}"),
@@ -806,11 +1512,14 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                 })
             continue
 
-        reply = (msg_obj.get("content") or "").strip() or "(Empty response from model)"
+        reply = (msg_obj.get("content") or "").strip() or _synthesize_without_tools(model, messages_to_send, headers)
         brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
         return reply
 
-    return "Agent mencapai batas maksimum iterasi tool (8 langkah). Coba pecah pertanyaan lebih spesifik."
+    edit_status_message(chat_id, status_msg_id, "🧠 Menyusun rangkuman akhir dari seluruh data...", raw_plain=True)
+    reply = _synthesize_without_tools(model, messages_to_send, headers)
+    brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
+    return reply
 
 
 # ---------------------------------------------------------------------------
@@ -862,9 +1571,10 @@ def _extract_pdf_text(raw: bytes) -> str:
 
 def _process_video_ffmpeg(raw: bytes, ext: str = "mp4") -> tuple[list[bytes], bytes | None, float]:
     tag = uuid.uuid4().hex[:10]
-    in_path = Path(f"/tmp/tg_vid_{tag}.{ext}")
-    frame_pattern = f"/tmp/tg_frm_{tag}_%d.jpg"
-    wav_path = Path(f"/tmp/tg_aud_{tag}.wav")
+    tmp_dir = Path(tempfile.gettempdir())
+    in_path = tmp_dir / f"tg_vid_{tag}.{ext}"
+    frame_pattern = str(tmp_dir / f"tg_frm_{tag}_%d.jpg")
+    wav_path = tmp_dir / f"tg_aud_{tag}.wav"
     try:
         in_path.write_bytes(raw)
         # Probe duration
@@ -885,14 +1595,14 @@ def _process_video_ffmpeg(raw: bytes, ext: str = "mp4") -> tuple[list[bytes], by
         )
         frames = []
         for idx in range(1, 5):
-            fp = Path(f"/tmp/tg_frm_{tag}_{idx}.jpg")
+            fp = tmp_dir / f"tg_frm_{tag}_{idx}.jpg"
             if fp.exists() and fp.stat().st_size > 0:
                 frames.append(fp.read_bytes())
 
-        # Extract up to 25s mono 8kHz WAV audio if video has an audio track
+        # Extract up to 180s mono 8kHz WAV audio if video has an audio track (~2.88 MB max)
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(in_path), "-vn", "-t", "25", "-ar", "8000", "-ac", "1", str(wav_path)],
-            capture_output=True, timeout=15,
+            ["ffmpeg", "-y", "-i", str(in_path), "-vn", "-t", "180", "-ar", "8000", "-ac", "1", str(wav_path)],
+            capture_output=True, timeout=35,
         )
         wav_bytes = wav_path.read_bytes() if (wav_path.exists() and wav_path.stat().st_size > 1024) else None
         return frames, wav_bytes, dur
@@ -900,18 +1610,19 @@ def _process_video_ffmpeg(raw: bytes, ext: str = "mp4") -> tuple[list[bytes], by
         in_path.unlink(missing_ok=True)
         wav_path.unlink(missing_ok=True)
         for idx in range(1, 6):
-            Path(f"/tmp/tg_frm_{tag}_{idx}.jpg").unlink(missing_ok=True)
+            (tmp_dir / f"tg_frm_{tag}_{idx}.jpg").unlink(missing_ok=True)
 
 
 def _convert_audio_to_wav(raw: bytes, ext: str = "ogg") -> bytes:
     tag = uuid.uuid4().hex[:10]
-    in_path = Path(f"/tmp/tg_in_{tag}.{ext}")
-    out_path = Path(f"/tmp/tg_out_{tag}.wav")
+    tmp_dir = Path(tempfile.gettempdir())
+    in_path = tmp_dir / f"tg_in_{tag}.{ext}"
+    out_path = tmp_dir / f"tg_out_{tag}.wav"
     try:
         in_path.write_bytes(raw)
         proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", str(in_path), "-ar", "8000", "-ac", "1", "-t", "120", str(out_path)],
-            capture_output=True, timeout=20,
+            ["ffmpeg", "-y", "-i", str(in_path), "-ar", "8000", "-ac", "1", "-t", "180", str(out_path)],
+            capture_output=True, timeout=25,
         )
         if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 200:
             return out_path.read_bytes()
@@ -1147,6 +1858,10 @@ def hot_update_bot(chat_id: int) -> None:
             Path(f"/app/{fname}").write_bytes(content)
             updated.append(fname)
 
+        if importlib.util.find_spec("youtube_transcript_api") is None or not (shutil.which("yt-dlp") or Path("/opt/venv/bin/yt-dlp").exists()):
+            edit_status_message(chat_id, msg_id, "⏳ Menginstal modul YouTube & medsos (`youtube-transcript-api`, `yt-dlp`)...", raw_plain=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "youtube-transcript-api", "yt-dlp"], capture_output=True, text=True, timeout=90)
+
         edit_status_message(chat_id, msg_id, f"**Hot-reload sukses!** Updated: `{', '.join(updated)}`. Restarting process (~1 detik)...")
         time.sleep(0.5)
         os.execv(sys.executable, [sys.executable, "/app/telegram_bot.py"])
@@ -1197,6 +1912,8 @@ def handle_message(msg: dict) -> None:
             f"- `/nomad <query>` — cari instan Nomad HCL/Consul/Runbook\n"
             f"- `/graph [query]` — Graphify dependensi + kirim peta HTML interaktif\n"
             f"- `/design <topik>` — buat diagram arsitektur PNG langsung ke chat\n"
+            f"- `/rangkum <url>` | `/yt <url>` — rangkum YouTube, video X, TikTok, artikel web\n"
+            f"- `/web <query>` | `/search <query>` — cari berita & artikel dari Google/Web\n"
             f"- `/mcp` | `/syncworkspace` | `/update` | `/reset`\n\n"
             f"**Multimodal & Sandbox:**\n"
             f"Kirim langsung **Foto, Video, Voice Note, PDF, DOCX, XLSX, atau Kode**!\n"
@@ -1295,6 +2012,26 @@ def handle_message(msg: dict) -> None:
             f"lalu WAJIB panggil tool `render_diagram` (diagram_type='mermaid') agar PNG langsung terkirim ke Telegram."
         )
         reply = ask_9router(chat_id, design_prompt, status_msg_id=status_msg_id, enable_tools=True)
+        edit_status_message(chat_id, status_msg_id, reply)
+        return
+
+    if text.startswith("/yt ") or text.startswith("/rangkum "):
+        target = text.split(" ", 1)[1].strip()
+        status_msg_id = send_message(chat_id, "🎬 Mengekstrak & merangkum konten...", raw_plain=True)
+        prompt = (
+            f"Rangkum lengkap dan terstruktur konten dari: {target}\n"
+            f"Jika ini URL video (YouTube, x.com video, video.twimg.com, TikTok, Reels, .mp4), WAJIB panggil `summarize_video_or_youtube`. "
+            f"Jika ini artikel web atau postingan X/Reddit biasa, panggil `read_web_or_social`."
+        )
+        reply = ask_9router(chat_id, prompt, status_msg_id=status_msg_id, enable_tools=True)
+        edit_status_message(chat_id, status_msg_id, reply)
+        return
+
+    if text.startswith("/web ") or text.startswith("/search "):
+        query = text.split(" ", 1)[1].strip()
+        status_msg_id = send_message(chat_id, "🌐 Mencari di Google/Web...", raw_plain=True)
+        prompt = f"Cari informasi terbaru di Google/Web menggunakan `web_search` tentang: {query}. Baca 1-2 artikel paling relevan pakai `read_web_or_social` lalu sajikan ringkasan akurat beserta sumber URL-nya."
+        reply = ask_9router(chat_id, prompt, status_msg_id=status_msg_id, enable_tools=True)
         edit_status_message(chat_id, status_msg_id, reply)
         return
 

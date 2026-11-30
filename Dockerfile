@@ -35,9 +35,9 @@ ENV HOME=/home/node \
     HOSTNAME=0.0.0.0 \
     NODE_OPTIONS="--max-old-space-size=280"
 
-# Lightweight venv (huggingface_hub + pure-Python pypdf)
+# Lightweight venv (huggingface_hub + pure-Python pypdf + YouTube/social media extractors)
 RUN python3 -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir huggingface_hub pypdf
+    /opt/venv/bin/pip install --no-cache-dir huggingface_hub pypdf youtube-transcript-api yt-dlp
 
 # Install 9router globally
 RUN npm install -g 9router --no-audit --no-fund && npm cache clean --force
