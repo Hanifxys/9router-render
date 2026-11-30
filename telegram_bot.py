@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-Ultra-lightweight (stdlib-only, <15 MB RAM) 24/7 Telegram Bot bridge for 9Router.
-Connects Telegram long-polling directly to local 9Router OpenAI-compatible API.
+Ultra-lightweight (stdlib-only, <20 MB RAM) 24/7 concurrent Telegram Bot bridge for 9Router.
+Features:
+- Multi-threaded concurrent message handling (non-blocking poll loop)
+- Continuous 'typing...' indicator for long reasoning responses
+- Model presets: /planner, /fast, /turbo, /model <name>, /bench, /reset, /whoami
 """
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -20,6 +24,7 @@ MAX_HISTORY = 16
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
+state_lock = threading.Lock()
 chat_models: dict[int, str] = {}
 chat_history: dict[int, list[dict[str, str]]] = {}
 
@@ -37,7 +42,6 @@ def http_json(url: str, payload: dict | None = None, headers: dict | None = None
 def send_message(chat_id: int, text: str) -> None:
     if not text:
         return
-    # Telegram hard limit is 4096 chars per message
     chunk_size = 3900
     for i in range(0, len(text), chunk_size):
         chunk = text[i : i + chunk_size]
@@ -47,19 +51,23 @@ def send_message(chat_id: int, text: str) -> None:
             print(f"[tg-bot] sendMessage error: {exc}", flush=True)
 
 
-def send_typing(chat_id: int) -> None:
-    try:
-        http_json(f"{TG_API}/sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=10)
-    except Exception:
-        pass
+def keep_typing(chat_id: int, stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            http_json(f"{TG_API}/sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8)
+        except Exception:
+            pass
+        stop_event.wait(4.0)
 
 
 def ask_9router(chat_id: int, user_text: str) -> str:
-    model = chat_models.get(chat_id, DEFAULT_MODEL)
-    history = chat_history.setdefault(chat_id, [])
-    history.append({"role": "user", "content": user_text})
-    if len(history) > MAX_HISTORY:
-        history[:] = history[-MAX_HISTORY:]
+    with state_lock:
+        model = chat_models.get(chat_id, DEFAULT_MODEL)
+        history = chat_history.setdefault(chat_id, [])
+        history.append({"role": "user", "content": user_text})
+        if len(history) > MAX_HISTORY:
+            history[:] = history[-MAX_HISTORY:]
+        messages_snapshot = list(history)
 
     headers = {}
     if ROUTER_API_KEY:
@@ -67,19 +75,41 @@ def ask_9router(chat_id: int, user_text: str) -> str:
 
     payload = {
         "model": model,
-        "messages": history,
+        "messages": messages_snapshot,
         "stream": False,
     }
     try:
         resp = http_json(f"{ROUTER_BASE}/chat/completions", payload=payload, headers=headers, timeout=180)
         reply = resp["choices"][0]["message"]["content"]
-        history.append({"role": "assistant", "content": reply})
+        with state_lock:
+            chat_history.setdefault(chat_id, []).append({"role": "assistant", "content": reply})
         return reply
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")[:400]
         return f"9Router HTTP {e.code} ({model}): {body}"
     except Exception as exc:
         return f"9Router error ({model}): {exc}"
+
+
+def run_bench(chat_id: int) -> None:
+    headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
+    lines = ["Live 9Router Latency Benchmark:"]
+    for m in ("frontier-planner", "worker-fast", "ag/gemini-4-neon-low"):
+        t0 = time.perf_counter()
+        try:
+            resp = http_json(
+                f"{ROUTER_BASE}/chat/completions",
+                payload={"model": m, "messages": [{"role": "user", "content": "Reply OK"}], "stream": False, "max_tokens": 12},
+                headers=headers,
+                timeout=45,
+            )
+            ms = round((time.perf_counter() - t0) * 1000)
+            actual = resp.get("model", "?")
+            lines.append(f"- {m}: OK ({ms} ms | {actual})")
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000)
+            lines.append(f"- {m}: ERR ({ms} ms | {str(exc)[:80]})")
+    send_message(chat_id, "\n".join(lines))
 
 
 def handle_message(msg: dict) -> None:
@@ -98,44 +128,67 @@ def handle_message(msg: dict) -> None:
         return
 
     if text in ("/start", "/help"):
-        active = chat_models.get(chat_id, DEFAULT_MODEL)
+        with state_lock:
+            active = chat_models.get(chat_id, DEFAULT_MODEL)
         send_message(
             chat_id,
             f"9Router 24/7 Bot Active!\n"
             f"Active Model: {active}\n\n"
             f"Commands:\n"
-            f"/planner - Switch to frontier-planner (Claude 5.5 / Carbon)\n"
-            f"/fast - Switch to worker-fast (Neon / DeepSeek / Hydrogen)\n"
-            f"/model <name> - Switch to custom model/combo\n"
+            f"/planner - frontier-planner (Claude 5.5 / Carbon)\n"
+            f"/fast - worker-fast (Neon / DeepSeek / Hydrogen)\n"
+            f"/turbo - ag/gemini-4-neon-low (lowest latency)\n"
+            f"/model <name> - Switch to any model/combo\n"
+            f"/bench - Run live latency test\n"
             f"/reset - Clear chat context\n"
             f"/whoami - Show your Telegram User ID",
         )
         return
 
     if text == "/planner":
-        chat_models[chat_id] = "frontier-planner"
+        with state_lock:
+            chat_models[chat_id] = "frontier-planner"
         send_message(chat_id, "Switched model -> frontier-planner")
         return
 
     if text == "/fast":
-        chat_models[chat_id] = "worker-fast"
+        with state_lock:
+            chat_models[chat_id] = "worker-fast"
         send_message(chat_id, "Switched model -> worker-fast")
+        return
+
+    if text == "/turbo":
+        with state_lock:
+            chat_models[chat_id] = "ag/gemini-4-neon-low"
+        send_message(chat_id, "Switched model -> ag/gemini-4-neon-low (ultra-fast)")
+        return
+
+    if text == "/bench":
+        send_message(chat_id, "Running live benchmark...")
+        run_bench(chat_id)
         return
 
     if text.startswith("/model "):
         new_model = text.split(" ", 1)[1].strip()
         if new_model:
-            chat_models[chat_id] = new_model
+            with state_lock:
+                chat_models[chat_id] = new_model
             send_message(chat_id, f"Switched model -> {new_model}")
         return
 
     if text == "/reset":
-        chat_history[chat_id] = []
+        with state_lock:
+            chat_history[chat_id] = []
         send_message(chat_id, "Conversation context cleared.")
         return
 
-    send_typing(chat_id)
-    reply = ask_9router(chat_id, text)
+    stop_typing = threading.Event()
+    t_type = threading.Thread(target=keep_typing, args=(chat_id, stop_typing), daemon=True)
+    t_type.start()
+    try:
+        reply = ask_9router(chat_id, text)
+    finally:
+        stop_typing.set()
     send_message(chat_id, reply)
 
 
@@ -144,9 +197,8 @@ def main() -> None:
         print("[tg-bot] TELEGRAM_BOT_TOKEN not set; Telegram bridge disabled.", flush=True)
         return
 
-    # Wait briefly for 9Router local server to come up
     time.sleep(5)
-    print(f"[tg-bot] Starting 24/7 Telegram polling -> {ROUTER_BASE} (default model: {DEFAULT_MODEL})", flush=True)
+    print(f"[tg-bot] Starting concurrent 24/7 Telegram polling -> {ROUTER_BASE} (default: {DEFAULT_MODEL})", flush=True)
 
     offset = 0
     while True:
@@ -156,7 +208,7 @@ def main() -> None:
                 offset = upd["update_id"] + 1
                 msg = upd.get("message")
                 if msg:
-                    handle_message(msg)
+                    threading.Thread(target=handle_message, args=(msg,), daemon=True).start()
         except Exception as exc:
             print(f"[tg-bot] Poll error: {exc}", flush=True)
             time.sleep(5)
