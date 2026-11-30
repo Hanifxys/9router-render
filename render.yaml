@@ -24,7 +24,7 @@ services:
       - key: ROUTER_API_KEY
         sync: false
       - key: TELEGRAM_DEFAULT_MODEL
-        value: worker-fast
+        value: ag/gemini-4-neon-low
       - key: TAILSCALE_AUTHKEY
         sync: false
       - key: TAILSCALE_HOSTNAME

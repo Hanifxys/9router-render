@@ -1,11 +1,13 @@
 FROM node:22-slim
 
 # Lean image for Render Free Tier (512 MB RAM):
-# Python3 + huggingface_hub (state sync) + Tailscale (userspace-networking) + cloudflared (tunnel)
+# Cached base layer: Python3 + git + ripgrep + Tailscale + cloudflared
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
     python3-venv \
+    git \
+    ripgrep \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -25,6 +27,9 @@ RUN curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/downloa
 ENV HOME=/home/node \
     PATH=/home/node/.local/bin:/opt/venv/bin:$PATH \
     DATA_DIR=/home/node/.9router \
+    WORKSPACE_DIR=/home/node/workspace \
+    AGENT_BUNDLE_DIR=/home/node/agent_bundle \
+    SANDBOX_DIR=/home/node/sandbox \
     PORT=10000 \
     HOSTNAME=0.0.0.0 \
     NODE_OPTIONS="--max-old-space-size=280"
@@ -40,7 +45,7 @@ WORKDIR /app
 COPY --chown=node:node sync_state.py telegram_bot.py entrypoint.sh /app/
 RUN sed -i 's/\r$//' /app/entrypoint.sh /app/sync_state.py /app/telegram_bot.py && \
     chmod +x /app/entrypoint.sh && \
-    mkdir -p /home/node/.9router /home/node/.tailscale && \
+    mkdir -p /home/node/.9router /home/node/.tailscale /home/node/workspace /home/node/agent_bundle /home/node/sandbox && \
     chown -R node:node /home/node /app
 
 USER node
