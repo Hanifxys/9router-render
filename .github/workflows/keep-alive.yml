@@ -12,7 +12,7 @@ jobs:
     steps:
       - name: Ping 9Router Render Service
         env:
-          TARGET_URL: ${{ vars.RENDER_SERVICE_URL || 'https://9router-private-gateway.onrender.com/login' }}
+          TARGET_URL: ${{ vars.RENDER_SERVICE_URL || 'https://ninerouter-private-gateway.onrender.com/login' }}
         run: |
           echo "Pinging ${TARGET_URL}..."
           STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 30 "${TARGET_URL}" || echo "000")
