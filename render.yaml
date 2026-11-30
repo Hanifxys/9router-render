@@ -14,7 +14,7 @@ services:
       - key: SYNC_INTERVAL_SECONDS
         value: "300"
       - key: NODE_OPTIONS
-        value: "--max-old-space-size=320"
+        value: "--max-old-space-size=280"
       - key: INITIAL_PASSWORD
         sync: false
       - key: TELEGRAM_BOT_TOKEN
@@ -25,3 +25,11 @@ services:
         sync: false
       - key: TELEGRAM_DEFAULT_MODEL
         value: frontier-planner
+      - key: TAILSCALE_AUTHKEY
+        sync: false
+      - key: TAILSCALE_HOSTNAME
+        value: 9router-render
+      - key: CLOUDFLARE_TUNNEL_TOKEN
+        sync: false
+      - key: ENABLE_QUICK_TUNNEL
+        value: "false"

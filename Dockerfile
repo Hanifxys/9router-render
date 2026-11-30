@@ -1,12 +1,25 @@
 FROM node:22-slim
 
-# Lean image for Render Free Tier (512 MB RAM): Python3 + huggingface_hub for state sync + stdlib Telegram bot
+# Lean image for Render Free Tier (512 MB RAM):
+# Python3 + huggingface_hub (state sync) + Tailscale (userspace-networking) + cloudflared (tunnel)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
     python3-venv \
+    curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Install Tailscale static binaries (supports unprivileged userspace-networking mode on Render)
+RUN curl -fsSL https://pkgs.tailscale.com/stable/tailscale_latest_amd64.tgz -o /tmp/tailscale.tgz && \
+    tar -xzf /tmp/tailscale.tgz -C /tmp && \
+    cp /tmp/tailscale_*_amd64/tailscale /tmp/tailscale_*_amd64/tailscaled /usr/local/bin/ && \
+    chmod +x /usr/local/bin/tailscale /usr/local/bin/tailscaled && \
+    rm -rf /tmp/tailscale.tgz /tmp/tailscale_*_amd64
+
+# Install cloudflared static binary (Cloudflare Named & Quick Tunnels)
+RUN curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && \
+    chmod +x /usr/local/bin/cloudflared
 
 # Use built-in non-root user `node` (UID 1000 already exists in node:22-slim)
 ENV HOME=/home/node \
@@ -14,7 +27,7 @@ ENV HOME=/home/node \
     DATA_DIR=/home/node/.9router \
     PORT=10000 \
     HOSTNAME=0.0.0.0 \
-    NODE_OPTIONS="--max-old-space-size=320"
+    NODE_OPTIONS="--max-old-space-size=280"
 
 # Lightweight venv (only huggingface_hub, avoids OOM on 512MB RAM free tier)
 RUN python3 -m venv /opt/venv && \
@@ -27,7 +40,7 @@ WORKDIR /app
 COPY --chown=node:node sync_state.py telegram_bot.py entrypoint.sh /app/
 RUN sed -i 's/\r$//' /app/entrypoint.sh /app/sync_state.py /app/telegram_bot.py && \
     chmod +x /app/entrypoint.sh && \
-    mkdir -p /home/node/.9router && \
+    mkdir -p /home/node/.9router /home/node/.tailscale && \
     chown -R node:node /home/node /app
 
 USER node
