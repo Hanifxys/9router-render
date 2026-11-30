@@ -1,6 +1,6 @@
 FROM node:22-slim
 
-# Lean image for Render Free Tier (512 MB RAM): Python3 + huggingface_hub for persistent state sync
+# Lean image for Render Free Tier (512 MB RAM): Python3 + huggingface_hub for state sync + stdlib Telegram bot
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
@@ -24,8 +24,8 @@ RUN python3 -m venv /opt/venv && \
 RUN npm install -g 9router --no-audit --no-fund && npm cache clean --force
 
 WORKDIR /app
-COPY --chown=node:node sync_state.py entrypoint.sh /app/
-RUN sed -i 's/\r$//' /app/entrypoint.sh /app/sync_state.py && \
+COPY --chown=node:node sync_state.py telegram_bot.py entrypoint.sh /app/
+RUN sed -i 's/\r$//' /app/entrypoint.sh /app/sync_state.py /app/telegram_bot.py && \
     chmod +x /app/entrypoint.sh && \
     mkdir -p /home/node/.9router && \
     chown -R node:node /home/node /app

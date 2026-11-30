@@ -15,3 +15,11 @@ services:
         value: "300"
       - key: NODE_OPTIONS
         value: "--max-old-space-size=320"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ALLOWED_USER_IDS
+        sync: false
+      - key: ROUTER_API_KEY
+        sync: false
+      - key: TELEGRAM_DEFAULT_MODEL
+        value: frontier-planner
