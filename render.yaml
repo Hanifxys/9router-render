@@ -24,7 +24,7 @@ services:
       - key: ROUTER_API_KEY
         sync: false
       - key: TELEGRAM_DEFAULT_MODEL
-        value: frontier-planner
+        value: worker-fast
       - key: TAILSCALE_AUTHKEY
         sync: false
       - key: TAILSCALE_HOSTNAME
