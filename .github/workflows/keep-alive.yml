@@ -1,0 +1,24 @@
+name: Keep-Alive 24/7 Ping (Render Free Tier)
+
+on:
+  schedule:
+    # Ping every 10 minutes to prevent Render Free Tier 15-min idle spin-down
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping 9Router Render Service
+        env:
+          TARGET_URL: ${{ vars.RENDER_SERVICE_URL || 'https://9router-private-gateway.onrender.com/login' }}
+        run: |
+          echo "Pinging ${TARGET_URL}..."
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 30 "${TARGET_URL}" || echo "000")
+          echo "HTTP Status: ${STATUS}"
+          if [ "${STATUS}" -ge 200 ] && [ "${STATUS}" -lt 400 ]; then
+            echo "Service is awake and healthy!"
+          else
+            echo "::warning::Service returned HTTP ${STATUS} (may still be cold-starting or URL differs)"
+          fi

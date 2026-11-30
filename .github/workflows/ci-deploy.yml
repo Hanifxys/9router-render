@@ -1,0 +1,27 @@
+name: CI Validate & Auto-Deploy
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+jobs:
+  validate-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell & Python scripts
+        run: |
+          sh -n entrypoint.sh
+          python3 -m py_compile sync_state.py
+
+      - name: Dry-run Docker build check
+        run: docker build --no-cache -t 9router-render:ci .
+
+      - name: Trigger Render Deploy Hook (if configured)
+        if: ${{ secrets.RENDER_DEPLOY_HOOK_URL != '' }}
+        run: |
+          curl -fsSL -X POST "${{ secrets.RENDER_DEPLOY_HOOK_URL }}"
+          echo "Render Deploy Hook triggered successfully."
