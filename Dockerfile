@@ -1,13 +1,14 @@
 FROM node:22-slim
 
-# Lean image for Render Free Tier (512 MB RAM):
-# Cached base layer: Python3 + git + ripgrep + Tailscale + cloudflared
+# Lean cached base layer for Render Free Tier (512 MB RAM):
+# Python3 + git + ripgrep + ffmpeg (video/audio multimodal) + Tailscale + cloudflared
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
     python3-venv \
     git \
     ripgrep \
+    ffmpeg \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -34,16 +35,16 @@ ENV HOME=/home/node \
     HOSTNAME=0.0.0.0 \
     NODE_OPTIONS="--max-old-space-size=280"
 
-# Lightweight venv (only huggingface_hub, avoids OOM on 512MB RAM free tier)
+# Lightweight venv (huggingface_hub + pure-Python pypdf)
 RUN python3 -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir huggingface_hub
+    /opt/venv/bin/pip install --no-cache-dir huggingface_hub pypdf
 
 # Install 9router globally
 RUN npm install -g 9router --no-audit --no-fund && npm cache clean --force
 
 WORKDIR /app
-COPY --chown=node:node sync_state.py telegram_bot.py entrypoint.sh /app/
-RUN sed -i 's/\r$//' /app/entrypoint.sh /app/sync_state.py /app/telegram_bot.py && \
+COPY --chown=node:node brain_db.py sync_state.py telegram_bot.py entrypoint.sh /app/
+RUN sed -i 's/\r$//' /app/entrypoint.sh /app/brain_db.py /app/sync_state.py /app/telegram_bot.py && \
     chmod +x /app/entrypoint.sh && \
     mkdir -p /home/node/.9router /home/node/.tailscale /home/node/workspace /home/node/agent_bundle /home/node/sandbox && \
     chown -R node:node /home/node /app

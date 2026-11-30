@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 .env
 *.bak
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.tar.gz

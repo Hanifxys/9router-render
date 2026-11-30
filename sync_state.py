@@ -13,6 +13,9 @@ import time
 from pathlib import Path
 from huggingface_hub import HfApi, snapshot_download
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import brain_db
+
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/home/node/.9router"))
 BUNDLE_DIR = Path(os.environ.get("AGENT_BUNDLE_DIR", "/home/node/agent_bundle"))
 WORKSPACE_DIR = Path(os.environ.get("WORKSPACE_DIR", "/home/node/workspace"))
@@ -25,6 +28,16 @@ PERSIST_ITEMS = ["db", "auth", "jwt-secret", "machine-id"]
 
 def is_configured() -> bool:
     return bool(HF_TOKEN and HF_DATASET_REPO)
+
+
+def _hash_file_into(h, label: bytes, fp: Path) -> None:
+    if fp.exists() and fp.is_file():
+        h.update(label)
+        try:
+            st = fp.stat()
+            h.update(f"{st.st_size}:{int(st.st_mtime)}".encode())
+        except OSError:
+            pass
 
 
 def compute_state_hash() -> str:
@@ -45,13 +58,9 @@ def compute_state_hash() -> str:
                         h.update(p.read_bytes())
                     except OSError:
                         pass
-    mem_file = BUNDLE_DIR / "memory.jsonl"
-    if mem_file.exists():
-        h.update(b"memory.jsonl")
-        try:
-            h.update(mem_file.read_bytes())
-        except OSError:
-            pass
+    _hash_file_into(h, b"memory.jsonl", BUNDLE_DIR / "memory.jsonl")
+    _hash_file_into(h, b"agent_brain.db", BUNDLE_DIR / "agent_brain.db")
+    _hash_file_into(h, b"agent_brain.db-wal", BUNDLE_DIR / "agent_brain.db-wal")
     return h.hexdigest()
 
 
@@ -107,13 +116,13 @@ def restore_workspace_and_secrets() -> None:
     BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        print(f"[sync_state] Restoring workspace & secrets from {HF_DATASET_REPO}...", flush=True)
+        print(f"[sync_state] Restoring workspace, secrets & SQLite Brain from {HF_DATASET_REPO}...", flush=True)
         snapshot_download(
             repo_id=HF_DATASET_REPO,
             repo_type="dataset",
             local_dir=str(BUNDLE_DIR),
             token=HF_TOKEN,
-            allow_patterns=["workspace-oet-rms.tar.gz", "agent-secrets.json", "memory.jsonl"],
+            allow_patterns=["workspace-oet-rms.tar.gz", "agent-secrets.json", "memory.jsonl", "agent_brain.db"],
         )
         tar_path = BUNDLE_DIR / "workspace-oet-rms.tar.gz"
         if tar_path.exists():
@@ -124,6 +133,9 @@ def restore_workspace_and_secrets() -> None:
         if secrets_path.exists():
             os.chmod(secrets_path, 0o600)
             _configure_git_credentials(secrets_path)
+
+        brain_db.init_db(BUNDLE_DIR / "agent_brain.db")
+        print(f"[sync_state] SQLite Brain ready: {brain_db.get_brain_stats(BUNDLE_DIR / 'agent_brain.db')}", flush=True)
     except Exception as exc:
         print(f"[sync_state] Workspace/secrets restore skipped/failed: {exc}", flush=True)
 
@@ -175,7 +187,20 @@ def backup() -> None:
                 token=HF_TOKEN,
                 commit_message="chore: sync agent memory.jsonl",
             )
-        print("[sync_state] State backed up to private HF dataset.", flush=True)
+        db_file = BUNDLE_DIR / "agent_brain.db"
+        if db_file.exists():
+            snap_tmp = Path("/tmp/agent_brain_backup.db")
+            brain_db.safe_sqlite_backup(db_file, snap_tmp)
+            api.upload_file(
+                path_or_fileobj=str(snap_tmp),
+                path_in_repo="agent_brain.db",
+                repo_id=HF_DATASET_REPO,
+                repo_type="dataset",
+                token=HF_TOKEN,
+                commit_message="chore: sync agent_brain.db SQLite Brain snapshot",
+            )
+            snap_tmp.unlink(missing_ok=True)
+        print("[sync_state] State & SQLite Brain backed up to private HF dataset.", flush=True)
     except Exception as exc:
         print(f"[sync_state] Backup error: {exc}", flush=True)
 
@@ -184,7 +209,7 @@ def watch() -> None:
     if not is_configured():
         return
     last_hash = compute_state_hash()
-    print(f"[sync_state] Watching {DATA_DIR} & memory every {SYNC_INTERVAL}s...", flush=True)
+    print(f"[sync_state] Watching {DATA_DIR}, memory, & SQLite Brain every {SYNC_INTERVAL}s...", flush=True)
     while True:
         time.sleep(SYNC_INTERVAL)
         current_hash = compute_state_hash()

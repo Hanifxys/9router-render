@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 """
-Ultra-lightweight (stdlib-only) 24/7 concurrent Agentic Telegram Bot & Sandbox for 9Router.
-Capabilities:
-- Fast default model: ag/gemini-4-neon-low (with /neon, /fast, /planner, /turbo, /model)
-- Live Telegram status progress updates (editMessageText as tools execute)
-- Clean Telegram HTML formatting (no raw ** or ### clutter)
-- Full Multimodal: Photos, Documents/Files, Voice Notes/Audio
-- Autonomous Agentic Tool-Calling (Antigravity-equivalent MCP suite without Node RAM overhead):
-  * Workspace OET/RMS/Klik Code Search & Read (ripgrep + safe file reader)
-  * Jira REST API v3 (atklik.atlassian.net)
-  * Confluence REST API (atklik.atlassian.net/wiki)
-  * GitLab REST API v4 (gitlab.com)
-  * Git CLI with stored PAT credentials
-  * Memory Knowledge Graph (memory.jsonl)
-  * Isolated Sandbox execution (/run, /bg, /jobs, /log, /kill)
+Ultra-lightweight (stdlib + pypdf) 24/7 Agentic AI Workstation Bot for 9Router.
+Features:
+- Persistent SQLite + FTS5 Brain (Agent Soul, 100+ Skills, 180+ Nomad/Infra Docs, Graphify, Memories, Chat History)
+- Architecture & Visual Design Engine: Mermaid PNG (via sendPhoto) + Draw.io XML + Interactive Graphify HTML
+- Tuned High-Speed Multimodal Pipeline:
+  * Photo (<=1280px optimal tier)
+  * Video / Video Note / GIF (ffmpeg 4 keyframes + 8kHz mono WAV)
+  * Voice / Audio (ffmpeg 8kHz mono WAV fast-path)
+  * Rich Documents (.pdf via pypdf, .docx/.xlsx XML extraction, code/.nomad/.hcl/.log) WITH full agentic tools enabled
+- Autonomous Tool-Calling (13 native tools, zero extra Node RAM):
+  ops_search, graphify_tool, render_diagram, skill_tool, soul_memory_tool,
+  workspace_list/search/read_file, jira_api, confluence_api, gitlab_api, git_exec, sandbox_exec
 - Instant Hot-Reload (/update) & Workspace Refresh (/syncworkspace)
 """
 import base64
 import html
+import io
 import json
 import os
 import re
@@ -27,9 +26,14 @@ import sys
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import brain_db
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_IDS_RAW = os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "").strip()
@@ -47,17 +51,17 @@ WORKSPACE_DIR = Path(os.environ.get("WORKSPACE_DIR", "/home/node/workspace"))
 BUNDLE_DIR = Path(os.environ.get("AGENT_BUNDLE_DIR", "/home/node/agent_bundle"))
 SECRETS_FILE = BUNDLE_DIR / "agent-secrets.json"
 MEMORY_FILE = BUNDLE_DIR / "memory.jsonl"
+DB_PATH = brain_db.DB_PATH
 
 for _d in (SANDBOX_DIR, SANDBOX_LOGS, WORKSPACE_DIR, BUNDLE_DIR):
     _d.mkdir(parents=True, exist_ok=True)
+brain_db.init_db(DB_PATH)
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_FILE_API = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 RAW_REPO_BASE = "https://raw.githubusercontent.com/Hanifxys/9router-render/master"
 
 state_lock = threading.Lock()
-chat_models: dict[int, str] = {}
-chat_history: dict[int, list[dict]] = {}
 jobs: dict[int, dict] = {}
 job_counter = 0
 
@@ -83,14 +87,50 @@ def http_json(url: str, payload: dict | None = None, headers: dict | None = None
         return json.loads(raw) if raw.strip() else {"ok": True, "status": resp.status}
 
 
-def download_telegram_file(file_id: str, max_bytes: int = 12 * 1024 * 1024) -> tuple[bytes, str]:
+def build_multipart(fields: dict[str, str], files: list[tuple[str, str, str, bytes]]) -> tuple[bytes, str]:
+    boundary = f"----9RouterBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8"))
+    for field_name, filename, content_type, data in files:
+        chunks.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+        )
+        chunks.append(data)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def send_photo_bytes(chat_id: int, png_bytes: bytes, caption: str = "", filename: str = "diagram.png") -> dict:
+    fields = {"chat_id": str(chat_id)}
+    if caption:
+        fields["caption"] = caption[:1000]
+    body, ctype = build_multipart(fields, [("photo", filename, "image/png", png_bytes)])
+    req = urllib.request.Request(f"{TG_API}/sendPhoto", data=body, headers={"Content-Type": ctype}, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def send_document_bytes(chat_id: int, file_bytes: bytes, filename: str, caption: str = "") -> dict:
+    fields = {"chat_id": str(chat_id)}
+    if caption:
+        fields["caption"] = caption[:1000]
+    body, ctype = build_multipart(fields, [("document", filename, "application/octet-stream", file_bytes)])
+    req = urllib.request.Request(f"{TG_API}/sendDocument", data=body, headers={"Content-Type": ctype}, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def download_telegram_file(file_id: str, max_bytes: int = 20 * 1024 * 1024) -> tuple[bytes, str]:
     info = http_json(f"{TG_API}/getFile", {"file_id": file_id}, timeout=20)
     file_path = info["result"]["file_path"]
     url = f"{TG_FILE_API}/{file_path}"
-    with urllib.request.urlopen(url, timeout=30) as resp:
+    with urllib.request.urlopen(url, timeout=45) as resp:
         raw = resp.read(max_bytes + 1)
         if len(raw) > max_bytes:
-            raise ValueError(f"File too large (>{max_bytes // (1024*1024)} MB)")
+            raise ValueError(f"File terlalu besar (>{max_bytes // (1024*1024)} MB)")
         return raw, file_path
 
 
@@ -172,7 +212,6 @@ def edit_status_message(chat_id: int, message_id: int | None, text: str, raw_pla
         err_body = e.read().decode("utf-8", errors="replace")
         if "message is not modified" in err_body.lower():
             return
-        # Fallback: send plain text if HTML tag split across chunk boundary
         plain_chunk = re.sub(r"<[^>]+>", "", first_chunk)
         try:
             http_json(f"{TG_API}/editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": plain_chunk}, timeout=20)
@@ -232,8 +271,94 @@ def _safe_resolve(base: Path, subpath: str) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Agentic MCP-Equivalent Tool Implementations (Zero Node Process Overhead)
+# 13 Agentic Tools (SQLite Brain + Graphify + Diagrams + Workspace + MCP APIs)
 # ---------------------------------------------------------------------------
+
+def tool_ops_search(query: str, full_doc: bool = False) -> str:
+    if full_doc:
+        doc = brain_db.get_ops_doc(query, db_path=DB_PATH)
+        if not doc:
+            return f"Ops/Nomad doc not found: {query}"
+        return f"[{doc['category']}] {doc['title']} ({doc['path']})\n\n{doc['content'][:6000]}"
+    hits = brain_db.search_ops(query, limit=6, db_path=DB_PATH)
+    if not hits:
+        return f"No Nomad/Infra/Runbook docs matched '{query}'."
+    out = []
+    for h in hits:
+        out.append(f"### [{h['category']}] {h['title']}\nPath: {h['path']}\n{h['snippet'][:700]}\n")
+    return "\n".join(out)[:6500]
+
+
+def tool_graphify(chat_id: int, action: str, query: str = "", target_b: str = "") -> str:
+    act = (action or "query").lower().strip()
+    if act == "path":
+        res = brain_db.graph_shortest_path(query, target_b, db_path=DB_PATH)
+        return json.dumps(res, ensure_ascii=False, indent=2)[:6000]
+    if act == "rebuild":
+        target = _safe_resolve(WORKSPACE_DIR, query) if query else WORKSPACE_DIR
+        res = brain_db.graph_index_directory(target, scope_prefix=query, db_path=DB_PATH)
+        return json.dumps(res, ensure_ascii=False)
+    if act == "export_html":
+        html_bytes = brain_db.export_graph_html(title=f"Graphify: {query or 'OET & RMS Architecture'}", filter_query=query, db_path=DB_PATH)
+        fname = f"graphify_{re.sub(r'[^a-zA-Z0-9_-]+', '_', query or 'full')[:32]}.html"
+        send_document_bytes(chat_id, html_bytes, fname, caption=f"Interactive Graphify Map ({query or 'All'})")
+        return f"Sent interactive Graphify HTML file '{fname}' ({len(html_bytes)} bytes) to Telegram chat."
+    res = brain_db.graph_query(query, depth=2, db_path=DB_PATH)
+    return json.dumps(res, ensure_ascii=False, indent=2)[:6500]
+
+
+def tool_render_diagram(chat_id: int, diagram_type: str, title: str, code: str) -> str:
+    dtype = (diagram_type or "mermaid").lower().strip()
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", title or "architecture")[:40].strip("_") or "diagram"
+    if dtype == "drawio":
+        xml_str = (code or "").strip()
+        if "<mxfile" not in xml_str:
+            xml_str = (
+                '<mxfile host="app.diagrams.net"><diagram name="' + html.escape(title or "Page-1") + '">'
+                '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+                + xml_str +
+                "</root></mxGraphModel></diagram></mxfile>"
+            )
+        data = xml_str.encode("utf-8")
+        send_document_bytes(chat_id, data, f"{safe_name}.drawio", caption=title or "Draw.io Architecture Diagram")
+        return f"Sent Draw.io diagram '{safe_name}.drawio' ({len(data)} bytes) directly to Telegram chat."
+
+    png_bytes = brain_db.render_mermaid_png(code)
+    send_photo_bytes(chat_id, png_bytes, caption=title or "Architecture Diagram", filename=f"{safe_name}.png")
+    return f"Rendered and sent PNG diagram '{title}' ({len(png_bytes)} bytes) directly to Telegram chat."
+
+
+def tool_skill(action: str, name_or_query: str = "", description: str = "", content: str = "") -> str:
+    act = (action or "search").lower().strip()
+    if act == "read":
+        sk = brain_db.get_skill(name_or_query, db_path=DB_PATH)
+        if not sk:
+            return f"Skill not found: {name_or_query}"
+        return f"Skill: {sk['name']} ({sk['source']})\nDescription: {sk['description']}\n\n{sk['content'][:6000]}"
+    if act == "save":
+        if not ALLOWED_IDS:
+            return "Blocked: saving skills requires TELEGRAM_ALLOWED_USER_IDS."
+        brain_db.upsert_skill(name_or_query, description, content, source="telegram_custom", db_path=DB_PATH)
+        return f"Saved skill '{name_or_query}' into SQLite Brain."
+    hits = brain_db.search_skills(name_or_query, limit=8, db_path=DB_PATH)
+    return json.dumps(hits, ensure_ascii=False, indent=2)[:5500] if hits else f"No skills found matching '{name_or_query}'."
+
+
+def tool_soul_memory(action: str, key_or_topic: str = "", value_or_fact: str = "", tags: str = "") -> str:
+    act = (action or "search_memory").lower().strip()
+    if act == "get_soul":
+        return json.dumps(brain_db.list_soul(db_path=DB_PATH), ensure_ascii=False, indent=2)
+    if act == "update_soul":
+        if not ALLOWED_IDS:
+            return "Blocked: updating soul requires TELEGRAM_ALLOWED_USER_IDS."
+        brain_db.set_soul(key_or_topic, value_or_fact, db_path=DB_PATH)
+        return f"Updated Agent Soul key '{key_or_topic}'."
+    if act == "save_memory":
+        mid = brain_db.save_memory(key_or_topic or "general", value_or_fact, tags=tags, db_path=DB_PATH)
+        return f"Saved persistent memory #{mid} under topic '{key_or_topic}'."
+    hits = brain_db.search_memories(key_or_topic, limit=10, db_path=DB_PATH)
+    return json.dumps(hits, ensure_ascii=False, indent=2)[:6000] if hits else "No matching memories found."
+
 
 def tool_workspace_list(subpath: str = "") -> str:
     target = _safe_resolve(WORKSPACE_DIR, subpath)
@@ -252,20 +377,17 @@ def tool_workspace_search(pattern: str, subpath: str = "") -> str:
     target = _safe_resolve(WORKSPACE_DIR, subpath)
     if not target.exists():
         return f"Target path not found: {subpath}"
-    try:
-        proc = subprocess.run(
-            ["rg", "-n", "-i", "--max-count", "40", "--max-filesize", "512K", pattern, str(target)],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        out = (proc.stdout or "").strip()
-        if not out:
-            return f"No matches found for '{pattern}' in {subpath or 'workspace'}."
-        out = out.replace(str(WORKSPACE_DIR.resolve()) + os.sep, "")
-        return out[:6000]
-    except Exception as exc:
-        return f"Search error: {exc}"
+    proc = subprocess.run(
+        ["rg", "-n", "-i", "--max-count", "40", "--max-filesize", "512K", pattern, str(target)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    out = (proc.stdout or "").strip()
+    if not out:
+        return f"No matches found for '{pattern}' in {subpath or 'workspace'}."
+    out = out.replace(str(WORKSPACE_DIR.resolve()) + os.sep, "")
+    return out[:6000]
 
 
 def tool_workspace_read_file(path: str, start_line: int = 1, end_line: int = 160) -> str:
@@ -294,10 +416,7 @@ def tool_jira_api(method: str, endpoint: str, body_json: str = "") -> str:
     secrets = load_secrets()
     site = secrets.get("ATLASSIAN_SITE_NAME", "atklik").strip()
     ep = endpoint.strip()
-    if ep.startswith("/rest/"):
-        url = f"https://{site}.atlassian.net{ep}"
-    else:
-        url = f"https://{site}.atlassian.net/rest/api/3/{ep.lstrip('/')}"
+    url = f"https://{site}.atlassian.net{ep}" if ep.startswith("/rest/") else f"https://{site}.atlassian.net/rest/api/3/{ep.lstrip('/')}"
     payload = json.loads(body_json) if body_json and body_json.strip() else None
     res = http_json(url, payload=payload, headers=_atlassian_headers(secrets), method=method.upper(), timeout=30)
     return json.dumps(res, ensure_ascii=False)[:6500]
@@ -339,46 +458,18 @@ def tool_git_exec(git_args: str, repo_dir: str = "") -> str:
     if subcmd in mutating and not ALLOWED_IDS:
         return "Blocked: mutating git commands require TELEGRAM_ALLOWED_USER_IDS to be configured."
 
-    base = SANDBOX_DIR
     clean_dir = (repo_dir or "").strip()
     if clean_dir.startswith("workspace/"):
         target = _safe_resolve(WORKSPACE_DIR, clean_dir[len("workspace/"):])
     elif clean_dir:
-        if (WORKSPACE_DIR / clean_dir).exists():
-            target = _safe_resolve(WORKSPACE_DIR, clean_dir)
-        else:
-            target = _safe_resolve(SANDBOX_DIR, clean_dir)
+        target = _safe_resolve(WORKSPACE_DIR, clean_dir) if (WORKSPACE_DIR / clean_dir).exists() else _safe_resolve(SANDBOX_DIR, clean_dir)
     else:
-        target = base
+        target = SANDBOX_DIR
 
     target.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(["git"] + tokens, cwd=str(target), capture_output=True, text=True, timeout=60)
     out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-    return (f"exit={proc.returncode}\n{out.strip()}")[:6000]
-
-
-def tool_memory_graph(action: str, query: str = "") -> str:
-    act = (action or "read").lower().strip()
-    if act == "append":
-        if not ALLOWED_IDS:
-            return "Blocked: writing memory requires TELEGRAM_ALLOWED_USER_IDS."
-        entry = query.strip()
-        try:
-            json.loads(entry)
-        except Exception:
-            entry = json.dumps({"type": "observation", "note": entry, "ts": int(time.time())})
-        with open(MEMORY_FILE, "a", encoding="utf-8") as mf:
-            mf.write(entry + "\n")
-        return "Appended observation to memory.jsonl"
-
-    if not MEMORY_FILE.exists():
-        return "memory.jsonl not found or empty."
-    lines = MEMORY_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-    if act == "search" and query.strip():
-        q = query.strip().lower()
-        hits = [ln for ln in lines if q in ln.lower()][:40]
-        return "\n".join(hits)[:6000] or f"No memory entries matching '{query}'."
-    return "\n".join(lines[-50:])[:6000]
+    return f"exit={proc.returncode}\n{out.strip()}"[:6000]
 
 
 def tool_sandbox_exec(command: str) -> str:
@@ -393,13 +484,92 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "workspace_list",
-            "description": "List directories and files in the synced OET/RMS/Klik source workspace (/home/node/workspace). Roots include 'work' (oet, rms, klik repos), 'docs_oet_gitlab', 'docs_rms_gitlab', and 'docs_work_klik'.",
+            "name": "ops_search",
+            "description": "Fast SQLite FTS5 search across 180+ Nomad (.nomad/.hcl), Consul, Runbooks, SOPs, and OET/RMS infra docs.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "subpath": {"type": "string", "description": "Optional relative path inside workspace, e.g. 'work/oet' or 'work/rms/internal'"}
+                    "query": {"type": "string", "description": "Search terms or doc path/title"},
+                    "full_doc": {"type": "boolean", "description": "Set true to read full content of the top matching doc"},
                 },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "graphify_tool",
+            "description": "Query the pre-built OET/RMS/Nomad/Consul Knowledge Graph (Graphify): inspect service neighbors & god nodes ('query'), find shortest path ('path'), rebuild ('rebuild'), or send interactive HTML map ('export_html').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["query", "path", "rebuild", "export_html"]},
+                    "query": {"type": "string", "description": "Service, Nomad job, or repo name (e.g. 'oet-webui', 'crmbe')"},
+                    "target_b": {"type": "string", "description": "Destination node when action='path'"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "render_diagram",
+            "description": "Generate an architecture, sequence, ERD, or flow diagram and send it directly to Telegram! Use 'mermaid' to send a crisp PNG image or 'drawio' to send a .drawio XML file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "diagram_type": {"type": "string", "enum": ["mermaid", "drawio"]},
+                    "title": {"type": "string", "description": "Short diagram title"},
+                    "code": {"type": "string", "description": "Valid Mermaid syntax (flowchart TD, sequenceDiagram, erDiagram) or Draw.io XML"},
+                },
+                "required": ["diagram_type", "title", "code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "skill_tool",
+            "description": "Search, read, or save reusable Antigravity engineering skills in SQLite Brain (100+ pre-loaded skills).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["search", "read", "save"]},
+                    "name_or_query": {"type": "string", "description": "Skill name or search keywords"},
+                    "description": {"type": "string", "description": "Short description when saving"},
+                    "content": {"type": "string", "description": "Markdown skill instructions when saving"},
+                },
+                "required": ["action", "name_or_query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "soul_memory_tool",
+            "description": "Read/update Agent Soul persona or save/search persistent long-term episodic memories in SQLite Brain.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["search_memory", "save_memory", "get_soul", "update_soul"]},
+                    "key_or_topic": {"type": "string", "description": "Memory topic/query or Soul key"},
+                    "value_or_fact": {"type": "string", "description": "Fact or Soul rule to save"},
+                    "tags": {"type": "string", "description": "Optional comma-separated tags"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_list",
+            "description": "List directories and files in the synced OET/RMS/Klik source workspace (/home/node/workspace).",
+            "parameters": {
+                "type": "object",
+                "properties": {"subpath": {"type": "string", "description": "Relative path, e.g. 'work/oet' or 'work/rms/internal'"}},
             },
         },
     },
@@ -407,12 +577,12 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "workspace_search",
-            "description": "Search code, Nomad configs, SQL, or docs in OET/RMS/Klik workspace using ripgrep.",
+            "description": "Search source code across OET/RMS/Klik workspace using ripgrep.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "Search keyword or regex pattern"},
-                    "subpath": {"type": "string", "description": "Optional relative subdirectory, e.g. 'work/oet' or 'work/rms'"},
+                    "pattern": {"type": "string", "description": "Search keyword or regex"},
+                    "subpath": {"type": "string", "description": "Optional relative subdirectory"},
                 },
                 "required": ["pattern"],
             },
@@ -422,13 +592,13 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "workspace_read_file",
-            "description": "Read lines from a file inside the OET/RMS/Klik workspace.",
+            "description": "Read numbered lines from a file inside /home/node/workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative path from workspace root"},
-                    "start_line": {"type": "integer", "description": "1-based start line (default 1)"},
-                    "end_line": {"type": "integer", "description": "1-based end line (default 160)"},
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
                 },
                 "required": ["path"],
             },
@@ -438,13 +608,13 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "jira_api",
-            "description": "Call Atlassian Jira REST API v3 (https://atklik.atlassian.net). E.g. GET 'search/jql?jql=assignee=currentUser()&maxResults=10' or 'issue/OET-123'.",
+            "description": "Call Atlassian Jira REST API v3 (atklik.atlassian.net). E.g. GET 'search/jql?jql=assignee=currentUser()&maxResults=10'.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE"]},
-                    "endpoint": {"type": "string", "description": "Path relative to /rest/api/3/ (or full /rest/... path)"},
-                    "body_json": {"type": "string", "description": "Optional JSON payload string for POST/PUT"},
+                    "endpoint": {"type": "string"},
+                    "body_json": {"type": "string"},
                 },
                 "required": ["method", "endpoint"],
             },
@@ -454,13 +624,13 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "confluence_api",
-            "description": "Call Atlassian Confluence REST API (https://atklik.atlassian.net/wiki). E.g. GET 'content/search?cql=title~\"RMS\"&limit=10' or 'space'.",
+            "description": "Call Atlassian Confluence REST API (atklik.atlassian.net/wiki). E.g. GET 'content/search?cql=title~\"RMS\"&limit=10'.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE"]},
-                    "endpoint": {"type": "string", "description": "Path relative to /wiki/rest/api/ (or /wiki/... path)"},
-                    "body_json": {"type": "string", "description": "Optional JSON payload string for POST/PUT"},
+                    "endpoint": {"type": "string"},
+                    "body_json": {"type": "string"},
                 },
                 "required": ["method", "endpoint"],
             },
@@ -470,13 +640,13 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "gitlab_api",
-            "description": "Call GitLab REST API v4 (gitlab.com). E.g. GET 'projects?membership=true&per_page=20' or 'projects/ID/merge_requests?state=opened'.",
+            "description": "Call GitLab REST API v4 (gitlab.com).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE"]},
-                    "endpoint": {"type": "string", "description": "Path relative to /api/v4/"},
-                    "body_json": {"type": "string", "description": "Optional JSON payload string"},
+                    "endpoint": {"type": "string"},
+                    "body_json": {"type": "string"},
                 },
                 "required": ["method", "endpoint"],
             },
@@ -486,13 +656,10 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "git_exec",
-            "description": "Execute git commands (clone, status, log, diff, pull, commit, push) inside sandbox or workspace with pre-configured GitLab PAT credentials.",
+            "description": "Run git commands inside sandbox or workspace with GitLab PAT configured.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "git_args": {"type": "string", "description": "Arguments after 'git', e.g. 'clone https://gitlab.com/kl-ops-excellence-tool/webui.git' or 'log -n 5 --oneline'"},
-                    "repo_dir": {"type": "string", "description": "Optional subdirectory inside sandbox or workspace"},
-                },
+                "properties": {"git_args": {"type": "string"}, "repo_dir": {"type": "string"}},
                 "required": ["git_args"],
             },
         },
@@ -500,28 +667,11 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "memory_graph",
-            "description": "Read, search, or append entries to the shared Antigravity memory.jsonl knowledge graph.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["read", "search", "append"]},
-                    "query": {"type": "string", "description": "Search keyword or JSON/text observation to append"},
-                },
-                "required": ["action"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "sandbox_exec",
-            "description": "Execute a shell command in /home/node/sandbox (Python, Node, curl, jq, etc.).",
+            "description": "Run a shell command in /home/node/sandbox.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Shell command to run"},
-                },
+                "properties": {"command": {"type": "string"}},
                 "required": ["command"],
             },
         },
@@ -529,24 +679,38 @@ OPENAI_TOOLS = [
 ]
 
 TOOL_STATUS_LABELS = {
+    "ops_search": "🛰️ Mencari di Nomad/Consul/Runbook Brain...",
+    "graphify_tool": "🕸️ Menelusuri Graphify Knowledge Graph...",
+    "render_diagram": "🎨 Menggambar & mengirim Diagram Arsitektur...",
+    "skill_tool": "🧩 Membuka Skill dari SQLite Brain...",
+    "soul_memory_tool": "🧠 Mengakses Soul & Persistent Memory...",
     "workspace_list": "📂 Membuka daftar folder OET/RMS...",
-    "workspace_search": "🔍 Mencari kode di workspace OET/RMS...",
+    "workspace_search": "🔍 Mencari source code OET/RMS...",
     "workspace_read_file": "📖 Membaca source file...",
     "jira_api": "📋 Mengakses Jira (atklik.atlassian.net)...",
     "confluence_api": "📄 Mengakses Confluence...",
     "gitlab_api": "🦊 Mengakses GitLab API...",
-    "git_exec": "🔧 Menjalankan perintah Git...",
-    "memory_graph": "🧠 Mengecek Memory Graph...",
+    "git_exec": "🔧 Menjalankan Git...",
     "sandbox_exec": "💻 Menjalankan command di Sandbox...",
 }
 
 
-def execute_tool_call(name: str, args_raw: str) -> str:
+def execute_tool_call(chat_id: int, name: str, args_raw: str) -> str:
     try:
         args = json.loads(args_raw) if args_raw else {}
     except Exception:
         args = {}
     try:
+        if name == "ops_search":
+            return tool_ops_search(args.get("query", ""), bool(args.get("full_doc", False)))
+        if name == "graphify_tool":
+            return tool_graphify(chat_id, args.get("action", "query"), args.get("query", ""), args.get("target_b", ""))
+        if name == "render_diagram":
+            return tool_render_diagram(chat_id, args.get("diagram_type", "mermaid"), args.get("title", "Architecture"), args.get("code", ""))
+        if name == "skill_tool":
+            return tool_skill(args.get("action", "search"), args.get("name_or_query", ""), args.get("description", ""), args.get("content", ""))
+        if name == "soul_memory_tool":
+            return tool_soul_memory(args.get("action", "search_memory"), args.get("key_or_topic", ""), args.get("value_or_fact", ""), args.get("tags", ""))
         if name == "workspace_list":
             return tool_workspace_list(args.get("subpath", ""))
         if name == "workspace_search":
@@ -561,8 +725,6 @@ def execute_tool_call(name: str, args_raw: str) -> str:
             return tool_gitlab_api(args.get("method", "GET"), args.get("endpoint", ""), args.get("body_json", ""))
         if name == "git_exec":
             return tool_git_exec(args.get("git_args", ""), args.get("repo_dir", ""))
-        if name == "memory_graph":
-            return tool_memory_graph(args.get("action", "read"), args.get("query", ""))
         if name == "sandbox_exec":
             return tool_sandbox_exec(args.get("command", ""))
         return f"Unknown tool: {name}"
@@ -571,28 +733,31 @@ def execute_tool_call(name: str, args_raw: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 9Router Agentic Loop (With Live Status Progress & Graceful No-Tool Fallback)
+# 9Router Agentic Loop (SQLite Soul + Persistent History + Live Progress)
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT = (
-    "Kamu adalah asisten AI pribadi Muhamad Hanif di Telegram dengan akses penuh ke: "
-    "(1) Source code OET, RMS, dan Klik di /home/node/workspace, "
-    "(2) Jira & Confluence (atklik.atlassian.net), "
-    "(3) GitLab API & Git CLI, "
-    "(4) Memory Graph & Sandbox Linux (/home/node/sandbox). "
-    "Jawab ringkas, akurat dalam bahasa Indonesia yang natural, dan selalu gunakan tool jika user menanyakan kode OET/RMS, tiket Jira, halaman Confluence, repo GitLab, atau eksekusi command."
-)
+def build_system_prompt() -> str:
+    soul = brain_db.get_soul_prompt(DB_PATH)
+    return (
+        f"{soul}\n\n"
+        "[TOOLS & WORKFLOW RULES]\n"
+        "- Gunakan `ops_search` untuk cek konfigurasi Nomad HCL, Consul service, runbook, atau infra OET/RMS dalam <2ms.\n"
+        "- Gunakan `graphify_tool` untuk melihat dependensi antar service/repo atau kirim peta interaktif (`export_html`).\n"
+        "- Gunakan `render_diagram` (type `mermaid` untuk gambar PNG, atau `drawio` untuk file `.drawio`) setiap kali user meminta desain arsitektur/flow/ERD.\n"
+        "- Gunakan `skill_tool` bila butuh panduan mendalam (incident-responder, go-programming-expert, graphify, dll.).\n"
+        "- Gunakan `soul_memory_tool` untuk menyimpan fakta penting jangka panjang atau memperbarui Soul.\n"
+        "- Gunakan `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec`, dan `sandbox_exec` untuk kerja langsung."
+    )
 
 
 def ask_9router(chat_id: int, user_content, history_summary: str | None = None, status_msg_id: int | None = None, enable_tools: bool = True) -> str:
-    with state_lock:
-        model = chat_models.get(chat_id, DEFAULT_MODEL)
-        history = chat_history.setdefault(chat_id, [])
-        messages_to_send = [{"role": "system", "content": SYSTEM_PROMPT}] + list(history) + [{"role": "user", "content": user_content}]
-        stored_user = history_summary if history_summary is not None else user_content
-        history.append({"role": "user", "content": stored_user})
-        if len(history) > MAX_HISTORY:
-            history[:] = history[-MAX_HISTORY:]
+    model = brain_db.get_chat_model(chat_id, DEFAULT_MODEL, db_path=DB_PATH)
+    history = brain_db.load_chat_history(chat_id, limit=MAX_HISTORY, db_path=DB_PATH)
+    sys_prompt = build_system_prompt()
+    messages_to_send = [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
+
+    stored_user = history_summary if history_summary is not None else (user_content if isinstance(user_content, str) else "[Multimodal]")
+    brain_db.append_chat_message(chat_id, "user", stored_user, db_path=DB_PATH)
 
     headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
     use_tools = enable_tools and not isinstance(user_content, list)
@@ -612,7 +777,6 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
             if use_tools and e.code in (400, 422):
-                # Fallback gracefully without tools if selected upstream rejects tool schema
                 use_tools = False
                 continue
             return f"9Router HTTP {e.code} ({model}): {body[:400]}"
@@ -634,7 +798,7 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                 targs = fn.get("arguments", "{}")
                 label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
                 edit_status_message(chat_id, status_msg_id, label, raw_plain=True)
-                result_str = execute_tool_call(tname, targs)
+                result_str = execute_tool_call(chat_id, tname, targs)
                 messages_to_send.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"call_{step}_{tname}"),
@@ -643,11 +807,230 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
             continue
 
         reply = (msg_obj.get("content") or "").strip() or "(Empty response from model)"
-        with state_lock:
-            chat_history.setdefault(chat_id, []).append({"role": "assistant", "content": reply})
+        brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
         return reply
 
     return "Agent mencapai batas maksimum iterasi tool (8 langkah). Coba pecah pertanyaan lebih spesifik."
+
+
+# ---------------------------------------------------------------------------
+# Tuned High-Speed Multimodal Pipeline (Photo, Video, Voice/Audio, PDF/DOCX/XLSX)
+# ---------------------------------------------------------------------------
+
+def _pick_optimal_photo(photos: list[dict]) -> dict:
+    under_1280 = [p for p in photos if max(p.get("width", 0), p.get("height", 0)) <= 1280]
+    if under_1280:
+        return max(under_1280, key=lambda p: p.get("width", 0) * p.get("height", 0))
+    return photos[-1]
+
+
+def _extract_docx_text(raw: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    paragraphs = []
+    for p in root.iter():
+        if p.tag.endswith("}p"):
+            texts = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
+            if texts:
+                paragraphs.append("".join(texts))
+    return "\n".join(paragraphs)[:60000]
+
+
+def _extract_xlsx_text(raw: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        shared = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root.iter():
+                if si.tag.endswith("}t") and si.text:
+                    shared.append(si.text)
+        sheets = [n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+    return f"Sheets: {', '.join(sheets)}\nExtracted strings ({len(shared)}):\n" + "\n".join(shared[:1200])[:60000]
+
+
+def _extract_pdf_text(raw: bytes) -> str:
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(raw))
+    pages = []
+    for idx, page in enumerate(reader.pages[:40], start=1):
+        txt = (page.extract_text() or "").strip()
+        if txt:
+            pages.append(f"--- Page {idx} ---\n{txt}")
+    return f"PDF Total Pages: {len(reader.pages)}\n" + "\n".join(pages)[:55000]
+
+
+def _process_video_ffmpeg(raw: bytes, ext: str = "mp4") -> tuple[list[bytes], bytes | None, float]:
+    tag = uuid.uuid4().hex[:10]
+    in_path = Path(f"/tmp/tg_vid_{tag}.{ext}")
+    frame_pattern = f"/tmp/tg_frm_{tag}_%d.jpg"
+    wav_path = Path(f"/tmp/tg_aud_{tag}.wav")
+    try:
+        in_path.write_bytes(raw)
+        # Probe duration
+        dur = 8.0
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(in_path)],
+            capture_output=True, text=True, timeout=10,
+        )
+        try:
+            dur = max(1.0, float((pr.stdout or "8").strip()))
+        except Exception:
+            dur = 8.0
+
+        fps_val = min(4.0, 4.0 / max(dur, 1.0))
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(in_path), "-vf", f"fps={fps_val:.4f},scale='min(640,iw)':-2", "-frames:v", "4", "-q:v", "5", frame_pattern],
+            capture_output=True, timeout=20,
+        )
+        frames = []
+        for idx in range(1, 5):
+            fp = Path(f"/tmp/tg_frm_{tag}_{idx}.jpg")
+            if fp.exists() and fp.stat().st_size > 0:
+                frames.append(fp.read_bytes())
+
+        # Extract up to 25s mono 8kHz WAV audio if video has an audio track
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(in_path), "-vn", "-t", "25", "-ar", "8000", "-ac", "1", str(wav_path)],
+            capture_output=True, timeout=15,
+        )
+        wav_bytes = wav_path.read_bytes() if (wav_path.exists() and wav_path.stat().st_size > 1024) else None
+        return frames, wav_bytes, dur
+    finally:
+        in_path.unlink(missing_ok=True)
+        wav_path.unlink(missing_ok=True)
+        for idx in range(1, 6):
+            Path(f"/tmp/tg_frm_{tag}_{idx}.jpg").unlink(missing_ok=True)
+
+
+def _convert_audio_to_wav(raw: bytes, ext: str = "ogg") -> bytes:
+    tag = uuid.uuid4().hex[:10]
+    in_path = Path(f"/tmp/tg_in_{tag}.{ext}")
+    out_path = Path(f"/tmp/tg_out_{tag}.wav")
+    try:
+        in_path.write_bytes(raw)
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(in_path), "-ar", "8000", "-ac", "1", "-t", "120", str(out_path)],
+            capture_output=True, timeout=20,
+        )
+        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 200:
+            return out_path.read_bytes()
+        return raw
+    finally:
+        in_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+
+
+def build_multimodal_input(msg: dict) -> tuple[object, str, bool]:
+    """Return (user_content, history_summary, enable_tools)."""
+    caption = (msg.get("caption") or "").strip()
+
+    # 1. Photo (tuned <=1280px resolution tier)
+    if msg.get("photo"):
+        best_photo = _pick_optimal_photo(msg["photo"])
+        raw, fpath = download_telegram_file(best_photo["file_id"])
+        b64 = base64.b64encode(raw).decode("ascii")
+        prompt_text = caption or "Analisa gambar/screenshot ini secara teknis, akurat, dan ringkas."
+        content = [
+            {"type": "text", "text": prompt_text},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]
+        return content, f"[Photo {best_photo.get('width')}x{best_photo.get('height')}] {prompt_text}", False
+
+    # 2. Video / Video Note / Animation (keyframes + audio WAV)
+    vid_obj = msg.get("video") or msg.get("video_note") or msg.get("animation")
+    if vid_obj:
+        raw, fpath = download_telegram_file(vid_obj["file_id"], max_bytes=20 * 1024 * 1024)
+        ext = Path(fpath).suffix.lstrip(".").lower() or "mp4"
+        frames, wav_bytes, dur = _process_video_ffmpeg(raw, ext=ext)
+        prompt_text = caption or f"Analisa video berdurasi {dur:.1f}s ini (berikut {len(frames)} keyframe visual dan audio jika ada)."
+        content: list[dict] = [{"type": "text", "text": prompt_text}]
+        for fb in frames:
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(fb).decode('ascii')}"}})
+        if wav_bytes:
+            content.append({"type": "image_url", "image_url": {"url": f"data:audio/wav;base64,{base64.b64encode(wav_bytes).decode('ascii')}"}})
+        return content, f"[Video {dur:.1f}s, {len(frames)} frames] {prompt_text}", False
+
+    # 3. Voice Note / Audio (tuned 8kHz mono WAV via fast data:audio/wav path)
+    audio_obj = msg.get("voice") or msg.get("audio")
+    if audio_obj:
+        raw, fpath = download_telegram_file(audio_obj["file_id"])
+        ext = Path(fpath).suffix.lstrip(".").lower() or "ogg"
+        if ext == "oga":
+            ext = "ogg"
+        wav_bytes = _convert_audio_to_wav(raw, ext=ext)
+        b64 = base64.b64encode(wav_bytes).decode("ascii")
+        prompt_text = caption or "Dengarkan pesan suara ini, transkripsikan intinya, lalu jawab permintaan saya secara langsung."
+        content = [
+            {"type": "text", "text": prompt_text},
+            {"type": "image_url", "image_url": {"url": f"data:audio/wav;base64,{b64}"}},
+        ]
+        return content, f"[Voice/Audio {len(wav_bytes)}B WAV] {prompt_text}", False
+
+    # 4. Document / File (keep enable_tools=True so bot can correlate with Jira/Nomad/Code!)
+    if msg.get("document"):
+        doc = msg["document"]
+        fname = doc.get("file_name", "uploaded_file")
+        mime = (doc.get("mime_type") or "").lower()
+        ext = Path(fname).suffix.lower()
+        raw, _ = download_telegram_file(doc["file_id"])
+        saved_path = SANDBOX_DIR / Path(fname).name
+        saved_path.write_bytes(raw)
+
+        if mime.startswith("image/"):
+            b64 = base64.b64encode(raw).decode("ascii")
+            prompt_text = caption or f"Analisa file gambar `{fname}` ini."
+            content = [
+                {"type": "text", "text": prompt_text},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+            ]
+            return content, f"[Image File: {fname}] {prompt_text}", False
+
+        if ext == ".pdf" or mime == "application/pdf":
+            extracted = _extract_pdf_text(raw)
+            prompt_text = caption or f"Ringkas & analisa dokumen PDF `{fname}` ini."
+            return (
+                f"{prompt_text}\n\nIsi PDF `{fname}` (tersimpan di `{saved_path}`):\n```\n{extracted}\n```",
+                f"[PDF: {fname} saved to {saved_path}] {prompt_text}",
+                True,
+            )
+
+        if ext == ".docx":
+            extracted = _extract_docx_text(raw)
+            prompt_text = caption or f"Ringkas & analisa dokumen Word `{fname}` ini."
+            return (
+                f"{prompt_text}\n\nIsi DOCX `{fname}` (tersimpan di `{saved_path}`):\n```\n{extracted}\n```",
+                f"[DOCX: {fname} saved to {saved_path}] {prompt_text}",
+                True,
+            )
+
+        if ext == ".xlsx":
+            extracted = _extract_xlsx_text(raw)
+            prompt_text = caption or f"Analisa isi spreadsheet `{fname}` ini."
+            return (
+                f"{prompt_text}\n\nIsi XLSX `{fname}` (tersimpan di `{saved_path}`):\n```\n{extracted}\n```",
+                f"[XLSX: {fname} saved to {saved_path}] {prompt_text}",
+                True,
+            )
+
+        try:
+            decoded = raw[:60000].decode("utf-8")
+            trunc_note = "\n...(truncated to 60KB)" if len(raw) > 60000 else ""
+            prompt_text = caption or f"Analisa isi file `{fname}` ini."
+            return (
+                f"{prompt_text}\n\nFile `{fname}` (tersimpan di `{saved_path}`):\n```\n{decoded}{trunc_note}\n```",
+                f"[File: {fname} saved to {saved_path}] {prompt_text}",
+                True,
+            )
+        except UnicodeDecodeError:
+            return (
+                f"File biner `{fname}` ({len(raw)} bytes) disimpan di sandbox: `{saved_path}`. "
+                f"Bisa langsung diproses pakai `/run` atau `sandbox_exec`. {caption}",
+                f"[Binary file saved: {saved_path}]",
+                True,
+            )
+
+    return None, "", False
 
 
 # ---------------------------------------------------------------------------
@@ -686,16 +1069,7 @@ def run_bg_sandbox(chat_id: int, cmd: str) -> None:
         with open(log_file, "w", encoding="utf-8", errors="replace") as lf:
             proc = subprocess.Popen(cmd, shell=True, cwd=str(SANDBOX_DIR), stdout=lf, stderr=subprocess.STDOUT, text=True)
             with state_lock:
-                jobs[jid] = {
-                    "id": jid,
-                    "cmd": cmd,
-                    "pid": proc.pid,
-                    "proc": proc,
-                    "status": "RUNNING",
-                    "started": t0,
-                    "log": log_file,
-                    "exit_code": None,
-                }
+                jobs[jid] = {"id": jid, "cmd": cmd, "pid": proc.pid, "proc": proc, "status": "RUNNING", "started": t0, "log": log_file, "exit_code": None}
             send_message(chat_id, f"Background Job **#{jid}** started (PID `{proc.pid}`)\n`{cmd}`\nCek log: `/log {jid}` | Stop: `/kill {jid}`")
             rc = proc.wait()
             elapsed = round(time.time() - t0, 1)
@@ -715,19 +1089,22 @@ def run_bg_sandbox(chat_id: int, cmd: str) -> None:
 
 def run_bench(chat_id: int) -> None:
     headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
-    lines = ["**Live 9Router Latency Benchmark:**"]
+    t_db = time.perf_counter()
+    _ = brain_db.search_ops("oet-webui nomad", limit=3, db_path=DB_PATH)
+    _ = brain_db.graph_query("oet-webui", depth=2, db_path=DB_PATH)
+    db_ms = round((time.perf_counter() - t_db) * 1000, 2)
+
+    lines = [f"**Live System & 9Router Benchmark:**\n- `SQLite FTS5 + Graphify`: **{db_ms} ms**"]
     for m in ("ag/gemini-4-neon-low", "worker-fast", "frontier-planner", "ag/gemini-4-hydrogen-low"):
         t0 = time.perf_counter()
         try:
             resp = http_json(
                 f"{ROUTER_BASE}/chat/completions",
                 payload={"model": m, "messages": [{"role": "user", "content": "Reply OK"}], "stream": False, "max_tokens": 12},
-                headers=headers,
-                timeout=45,
+                headers=headers, timeout=45,
             )
             ms = round((time.perf_counter() - t0) * 1000)
-            actual = resp.get("model", "?")
-            lines.append(f"- `{m}`: OK ({ms} ms | `{actual}`)")
+            lines.append(f"- `{m}`: OK ({ms} ms | `{resp.get('model', '?')}`)")
         except Exception as exc:
             ms = round((time.perf_counter() - t0) * 1000)
             lines.append(f"- `{m}`: ERR ({ms} ms | `{str(exc)[:80]}`)")
@@ -737,19 +1114,15 @@ def run_bench(chat_id: int) -> None:
 def show_mcp_status(chat_id: int) -> None:
     secrets = load_secrets()
     ws_count = sum(1 for _ in WORKSPACE_DIR.rglob("*") if _.is_file()) if WORKSPACE_DIR.exists() else 0
-    mem_lines = len(MEMORY_FILE.read_text(encoding="utf-8", errors="replace").splitlines()) if MEMORY_FILE.exists() else 0
-    jira_ok = bool(secrets.get("ATLASSIAN_API_TOKEN"))
-    gl_ok = bool(secrets.get("GITLAB_PERSONAL_ACCESS_TOKEN"))
-    git_cred_ok = (Path.home() / ".git-credentials").exists()
-
+    stats = brain_db.get_brain_stats(DB_PATH)
     msg = (
-        f"**Status Ekosistem MCP & Workspace Cloud:**\n"
-        f"- **Workspace OET/RMS/Klik:** `{ws_count}` file tersinkron di `/home/node/workspace`\n"
-        f"- **Jira & Confluence (`atklik`):** {'Connected' if jira_ok else 'Missing Token'}\n"
-        f"- **GitLab API (`gitlab.com`):** {'Connected' if gl_ok else 'Missing Token'}\n"
-        f"- **Git CLI Credentials:** {'Configured' if git_cred_ok else 'Not configured'}\n"
-        f"- **Memory Graph (`memory.jsonl`):** `{mem_lines}` entries\n"
-        f"- **Sandbox Dir:** `/home/node/sandbox`"
+        f"**Status SQLite Brain, MCP & Workspace Cloud:**\n"
+        f"- **SQLite Brain (`agent_brain.db`):** `{stats.get('size_mb', 0)} MB` | Soul `{stats.get('soul', 0)}` | Skills `{stats.get('skills', 0)}` | Nomad/Ops `{stats.get('ops_docs', 0)}` | Memories `{stats.get('memories', 0)}`\n"
+        f"- **Graphify Knowledge Graph:** `{stats.get('graph_nodes', 0)}` nodes | `{stats.get('graph_edges', 0)}` edges\n"
+        f"- **Workspace OET/RMS/Klik:** `{ws_count}` files di `/home/node/workspace`\n"
+        f"- **Jira & Confluence (`atklik`):** {'Connected' if secrets.get('ATLASSIAN_API_TOKEN') else 'Missing Token'}\n"
+        f"- **GitLab & Git CLI:** {'Connected' if secrets.get('GITLAB_PERSONAL_ACCESS_TOKEN') else 'Missing Token'}\n"
+        f"- **Multimodal Engines:** `ffmpeg` + `pypdf` + `mermaid.ink` + `drawio`"
     )
     send_message(chat_id, msg)
 
@@ -757,12 +1130,12 @@ def show_mcp_status(chat_id: int) -> None:
 def hot_update_bot(chat_id: int) -> None:
     if not check_sandbox_allowed(chat_id):
         return
-    msg_id = send_message(chat_id, "⏳ Mengunduh update bot terbaru dari GitHub...", raw_plain=True)
+    msg_id = send_message(chat_id, "⏳ Mengunduh update brain_db, sync_state, & telegram_bot dari GitHub...", raw_plain=True)
     gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
     headers = {"Authorization": f"Bearer {gh_token}"} if gh_token else {}
     updated = []
     try:
-        for fname in ("telegram_bot.py", "sync_state.py"):
+        for fname in ("brain_db.py", "sync_state.py", "telegram_bot.py"):
             req = urllib.request.Request(f"{RAW_REPO_BASE}/{fname}", headers=headers)
             with urllib.request.urlopen(req, timeout=20) as r:
                 content = r.read()
@@ -774,89 +1147,22 @@ def hot_update_bot(chat_id: int) -> None:
             Path(f"/app/{fname}").write_bytes(content)
             updated.append(fname)
 
-        edit_status_message(chat_id, msg_id, f"**Hot-reload sukses!** Updated: `{', '.join(updated)}`. Restarting bot process (~1 detik)...")
+        edit_status_message(chat_id, msg_id, f"**Hot-reload sukses!** Updated: `{', '.join(updated)}`. Restarting process (~1 detik)...")
         time.sleep(0.5)
         os.execv(sys.executable, [sys.executable, "/app/telegram_bot.py"])
     except Exception as exc:
-        edit_status_message(
-            chat_id,
-            msg_id,
-            f"Hot-update via raw GitHub gagal (`{exc}`). Jika repo GitHub Private, pastikan env `GITHUB_TOKEN` (PAT read) diisi di Render, atau gunakan auto-deploy Render.",
-        )
+        edit_status_message(chat_id, msg_id, f"Hot-update via raw GitHub gagal (`{exc}`). Pastikan `GITHUB_TOKEN` (PAT read) diisi di Render jika repo Private.")
 
 
 def sync_workspace_cmd(chat_id: int) -> None:
     if not check_sandbox_allowed(chat_id):
         return
-    msg_id = send_message(chat_id, "⏳ Sinkronisasi ulang Workspace OET/RMS & Secrets dari Private HF Dataset...", raw_plain=True)
+    msg_id = send_message(chat_id, "⏳ Sinkronisasi Workspace, Secrets & SQLite Brain dari Private HF Dataset...", raw_plain=True)
     proc = subprocess.run([sys.executable, "/app/sync_state.py", "workspace"], capture_output=True, text=True, timeout=120)
     ws_count = sum(1 for _ in WORKSPACE_DIR.rglob("*") if _.is_file()) if WORKSPACE_DIR.exists() else 0
+    stats = brain_db.get_brain_stats(DB_PATH)
     out = (proc.stdout or "") + (proc.stderr or "")
-    edit_status_message(chat_id, msg_id, f"**Sync Workspace selesai** (`{ws_count}` files di `/home/node/workspace`)\n```\n{out.strip()[-1500:]}\n```")
-
-
-def build_multimodal_input(msg: dict):
-    caption = (msg.get("caption") or "").strip()
-
-    if msg.get("photo"):
-        best_photo = msg["photo"][-1]
-        raw, fpath = download_telegram_file(best_photo["file_id"])
-        b64 = base64.b64encode(raw).decode("ascii")
-        prompt_text = caption or "Analisa gambar ini secara jelas dan ringkas."
-        content = [
-            {"type": "text", "text": prompt_text},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-        ]
-        return content, f"[Photo uploaded: {fpath}] {prompt_text}"
-
-    audio_obj = msg.get("voice") or msg.get("audio")
-    if audio_obj:
-        raw, fpath = download_telegram_file(audio_obj["file_id"])
-        ext = Path(fpath).suffix.lstrip(".").lower() or "ogg"
-        if ext == "oga":
-            ext = "ogg"
-        b64 = base64.b64encode(raw).decode("ascii")
-        prompt_text = caption or "Dengarkan pesan suara ini, transkripsikan intinya, lalu jawab permintaan saya."
-        content = [
-            {"type": "text", "text": prompt_text},
-            {"type": "input_audio", "input_audio": {"data": b64, "format": ext}},
-        ]
-        return content, f"[Voice/Audio uploaded: {fpath}] {prompt_text}"
-
-    if msg.get("document"):
-        doc = msg["document"]
-        fname = doc.get("file_name", "uploaded_file")
-        mime = doc.get("mime_type", "")
-        raw, _ = download_telegram_file(doc["file_id"])
-        saved_path = SANDBOX_DIR / Path(fname).name
-        saved_path.write_bytes(raw)
-
-        if mime.startswith("image/"):
-            b64 = base64.b64encode(raw).decode("ascii")
-            prompt_text = caption or f"Analisa file gambar `{fname}` ini."
-            content = [
-                {"type": "text", "text": prompt_text},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-            ]
-            return content, f"[Image File: {fname} saved to {saved_path}] {prompt_text}"
-
-        try:
-            decoded = raw[:64000].decode("utf-8")
-            trunc_note = "\n...(truncated to 64KB)" if len(raw) > 64000 else ""
-            prompt_text = caption or f"Analisa isi file `{fname}` ini."
-            full_prompt = (
-                f"{prompt_text}\n\nFile `{fname}` (tersimpan juga di sandbox `{saved_path}`):\n"
-                f"```\n{decoded}{trunc_note}\n```"
-            )
-            return full_prompt, f"[File: {fname} saved to {saved_path}] {prompt_text}"
-        except UnicodeDecodeError:
-            return (
-                f"File biner `{fname}` ({len(raw)} bytes) sudah disimpan di sandbox: `{saved_path}`. "
-                f"Kamu bisa proses file ini dengan `/run` atau `/bg`. {caption}",
-                f"[Binary file saved: {saved_path}]",
-            )
-
-    return None, None
+    edit_status_message(chat_id, msg_id, f"**Sync selesai** (`{ws_count}` files | Brain `{stats.get('skills', 0)}` skills, `{stats.get('ops_docs', 0)}` Nomad/Ops)\n```\n{out.strip()[-1200:]}\n```")
 
 
 def handle_message(msg: dict) -> None:
@@ -873,59 +1179,57 @@ def handle_message(msg: dict) -> None:
         return
 
     if text in ("/start", "/help"):
-        with state_lock:
-            active = chat_models.get(chat_id, DEFAULT_MODEL)
+        active = brain_db.get_chat_model(chat_id, DEFAULT_MODEL, db_path=DB_PATH)
+        stats = brain_db.get_brain_stats(DB_PATH)
         send_message(
             chat_id,
-            f"**9Router 24/7 Agentic AI (OET/RMS + MCP + Sandbox)**\n"
-            f"Model Aktif: `{active}`\n"
-            f"Akses Aktif: **Source Code OET/RMS, Jira, Confluence, GitLab, Git, Foto, File, Voice, Sandbox**\n\n"
-            f"**Model Commands:**\n"
-            f"- `/neon` — `ag/gemini-4-neon-low` (Cepat ~4s, default)\n"
-            f"- `/fast` — `worker-fast` (Neon Medium + Hydrogen failover)\n"
-            f"- `/planner` — `frontier-planner` (Claude 5.5 + Carbon, `87.3 tok/s`)\n"
-            f"- `/turbo` — `ag/gemini-4-hydrogen-low` (`21.9 tok/s`)\n"
-            f"- `/model <nama>` — ganti model/combo bebas\n"
-            f"- `/bench` — tes latency real-time\n"
-            f"- `/reset` — bersihkan riwayat chat\n\n"
-            f"**MCP, Ops & Sandbox Commands:**\n"
-            f"- `/mcp` — cek status koneksi Workspace OET/RMS, Jira, Confluence, GitLab, Git\n"
-            f"- `/syncworkspace` — tarik ulang source OET/RMS terbaru dari Private HF Dataset\n"
-            f"- `/update` — hot-reload kode bot instan (~2 detik)\n"
-            f"- `/run <cmd>` | `/bg <cmd>` | `/jobs` | `/log <id>` | `/kill <id>`",
+            f"**9Router Antigravity Mobile Edition** (`{active}`)\n"
+            f"SQLite Brain: `{stats.get('skills', 0)}` Skills | `{stats.get('ops_docs', 0)}` Nomad/Ops | `{stats.get('graph_nodes', 0)}` Graph Nodes\n\n"
+            f"**Model & Speed:**\n"
+            f"- `/neon` — `ag/gemini-4-neon-low` *(Default super cepat)*\n"
+            f"- `/fast` — `worker-fast` *(Neon Medium + Hydrogen)*\n"
+            f"- `/planner` — `frontier-planner` *(Claude 5.5 + Carbon `87.3 tok/s`)*\n"
+            f"- `/turbo` — `ag/gemini-4-hydrogen-low` *(`21.9 tok/s`)*\n"
+            f"- `/bench` — tes SQLite + latency 9Router\n\n"
+            f"**Brain, Nomad & Design:**\n"
+            f"- `/soul` | `/soul set <key> <val>` — lihat/ubah Soul agent\n"
+            f"- `/skills [query]` | `/skill <nama>` — cari/buka 108+ skill\n"
+            f"- `/nomad <query>` — cari instan Nomad HCL/Consul/Runbook\n"
+            f"- `/graph [query]` — Graphify dependensi + kirim peta HTML interaktif\n"
+            f"- `/design <topik>` — buat diagram arsitektur PNG langsung ke chat\n"
+            f"- `/mcp` | `/syncworkspace` | `/update` | `/reset`\n\n"
+            f"**Multimodal & Sandbox:**\n"
+            f"Kirim langsung **Foto, Video, Voice Note, PDF, DOCX, XLSX, atau Kode**!\n"
+            f"`/run <cmd>` | `/bg <cmd>` | `/jobs` | `/log <id>` | `/kill <id>`",
         )
         return
 
     if text == "/neon":
-        with state_lock:
-            chat_models[chat_id] = "ag/gemini-4-neon-low"
-        send_message(chat_id, "Model switched -> `ag/gemini-4-neon-low` (fast default)")
+        brain_db.set_chat_model(chat_id, "ag/gemini-4-neon-low", db_path=DB_PATH)
+        send_message(chat_id, "Model -> `ag/gemini-4-neon-low` (fast default)")
         return
 
     if text == "/fast":
-        with state_lock:
-            chat_models[chat_id] = "worker-fast"
-        send_message(chat_id, "Model switched -> `worker-fast` (Neon Medium + Hydrogen)")
+        brain_db.set_chat_model(chat_id, "worker-fast", db_path=DB_PATH)
+        send_message(chat_id, "Model -> `worker-fast`")
         return
 
     if text == "/planner":
-        with state_lock:
-            chat_models[chat_id] = "frontier-planner"
-        send_message(chat_id, "Model switched -> `frontier-planner` (Claude 5.5 / Carbon)")
+        brain_db.set_chat_model(chat_id, "frontier-planner", db_path=DB_PATH)
+        send_message(chat_id, "Model -> `frontier-planner` (Claude 5.5 / Carbon)")
         return
 
     if text == "/turbo":
-        with state_lock:
-            chat_models[chat_id] = "ag/gemini-4-hydrogen-low"
-        send_message(chat_id, "Model switched -> `ag/gemini-4-hydrogen-low`")
+        brain_db.set_chat_model(chat_id, "ag/gemini-4-hydrogen-low", db_path=DB_PATH)
+        send_message(chat_id, "Model -> `ag/gemini-4-hydrogen-low`")
         return
 
     if text == "/bench":
-        send_message(chat_id, "⏳ Menjalankan live benchmark...", raw_plain=True)
+        send_message(chat_id, "⏳ Menjalankan SQLite + 9Router benchmark...", raw_plain=True)
         run_bench(chat_id)
         return
 
-    if text == "/mcp":
+    if text in ("/mcp", "/brain"):
         show_mcp_status(chat_id)
         return
 
@@ -937,18 +1241,73 @@ def handle_message(msg: dict) -> None:
         sync_workspace_cmd(chat_id)
         return
 
+    if text == "/soul":
+        rows = brain_db.list_soul(db_path=DB_PATH)
+        lines = ["**Agent Soul (`agent_brain.db`):**"] + [f"- **{r['key']}:** {r['value']}" for r in rows]
+        send_message(chat_id, "\n".join(lines))
+        return
+
+    if text.startswith("/soul set "):
+        if not check_sandbox_allowed(chat_id):
+            return
+        rest = text[len("/soul set "):].strip()
+        parts = rest.split(" ", 1)
+        if len(parts) == 2:
+            brain_db.set_soul(parts[0], parts[1], db_path=DB_PATH)
+            send_message(chat_id, f"Agent Soul `{parts[0]}` berhasil disimpan permanen.")
+        else:
+            send_message(chat_id, "Format: `/soul set <key> <nilai>`")
+        return
+
+    if text == "/skills" or text.startswith("/skills "):
+        q = text[len("/skills"):].strip()
+        hits = brain_db.search_skills(q, limit=15, db_path=DB_PATH)
+        lines = [f"**Skills SQLite ({len(hits)} hasil):**"] + [f"- `{h['name']}` ({h['source']}) — {h['description'][:90]}" for h in hits]
+        send_message(chat_id, "\n".join(lines))
+        return
+
+    if text.startswith("/skill "):
+        sk = brain_db.get_skill(text.split(" ", 1)[1].strip(), db_path=DB_PATH)
+        send_message(chat_id, f"**Skill: `{sk['name']}`**\n{sk['description']}\n\n{sk['content'][:3200]}" if sk else "Skill tidak ditemukan.")
+        return
+
+    if text.startswith("/nomad "):
+        q = text.split(" ", 1)[1].strip()
+        send_message(chat_id, tool_ops_search(q, full_doc=False))
+        return
+
+    if text == "/graph" or text.startswith("/graph "):
+        q = text[len("/graph"):].strip()
+        g = brain_db.graph_query(q, depth=2, db_path=DB_PATH)
+        html_bytes = brain_db.export_graph_html(title=f"Graphify: {q or 'OET & RMS'}", filter_query=q, db_path=DB_PATH)
+        fname = f"graphify_{re.sub(r'[^a-zA-Z0-9_-]+', '_', q or 'full')[:32]}.html"
+        send_document_bytes(chat_id, html_bytes, fname, caption=f"Graphify Map ({len(g['nodes'])} nodes, {len(g['edges'])} edges)")
+        gods = ", ".join(f"`{gn['label']}`({gn['degree']})" for gn in g.get("god_nodes", [])[:6])
+        send_message(chat_id, f"**Graphify `{q or 'ALL'}`:** `{len(g['nodes'])}` nodes, `{len(g['edges'])}` edges.\n**God Nodes:** {gods}")
+        return
+
+    if text.startswith("/design "):
+        topic = text.split(" ", 1)[1].strip()
+        status_msg_id = send_message(chat_id, "🎨 Merancang diagram arsitektur...", raw_plain=True)
+        design_prompt = (
+            f"Buatkan diagram arsitektur Mermaid yang jelas, rapi, dan akurat untuk: {topic}. "
+            f"Jika menyangkut OET/RMS/Nomad/Consul, cek dulu faktanya dengan `ops_search` atau `graphify_tool`, "
+            f"lalu WAJIB panggil tool `render_diagram` (diagram_type='mermaid') agar PNG langsung terkirim ke Telegram."
+        )
+        reply = ask_9router(chat_id, design_prompt, status_msg_id=status_msg_id, enable_tools=True)
+        edit_status_message(chat_id, status_msg_id, reply)
+        return
+
     if text.startswith("/model "):
         new_model = text.split(" ", 1)[1].strip()
         if new_model:
-            with state_lock:
-                chat_models[chat_id] = new_model
-            send_message(chat_id, f"Model switched -> `{new_model}`")
+            brain_db.set_chat_model(chat_id, new_model, db_path=DB_PATH)
+            send_message(chat_id, f"Model -> `{new_model}`")
         return
 
     if text == "/reset":
-        with state_lock:
-            chat_history[chat_id] = []
-        send_message(chat_id, "Riwayat chat dibersihkan.")
+        brain_db.clear_chat_history(chat_id, db_path=DB_PATH)
+        send_message(chat_id, "Riwayat chat di SQLite dibersihkan.")
         return
 
     if text.startswith("/run "):
@@ -966,10 +1325,7 @@ def handle_message(msg: dict) -> None:
             if not jobs:
                 send_message(chat_id, "Belum ada background job.")
                 return
-            lines = ["**Sandbox Background Jobs:**"]
-            for jid, j in sorted(jobs.items()):
-                age = round(time.time() - j["started"])
-                lines.append(f"- **#{jid}** [{j['status']}] ({age}s) `{j['cmd'][:60]}`")
+            lines = ["**Sandbox Background Jobs:**"] + [f"- **#{jid}** [{j['status']}] ({round(time.time()-j['started'])}s) `{j['cmd'][:60]}`" for jid, j in sorted(jobs.items())]
         send_message(chat_id, "\n".join(lines))
         return
 
@@ -978,8 +1334,8 @@ def handle_message(msg: dict) -> None:
             return
         try:
             jid = int(text.split(" ", 1)[1].strip())
-            log_file = SANDBOX_LOGS / f"job_{jid}.log"
-            content = log_file.read_text(encoding="utf-8", errors="replace").strip() if log_file.exists() else "(log not found)"
+            lf = SANDBOX_LOGS / f"job_{jid}.log"
+            content = lf.read_text(encoding="utf-8", errors="replace").strip() if lf.exists() else "(log not found)"
             send_message(chat_id, f"**Log Job #{jid}:**\n```\n{content[-3200:] or '(empty)'}\n```")
         except Exception as exc:
             send_message(chat_id, f"Error membaca log: `{exc}`")
@@ -1001,19 +1357,20 @@ def handle_message(msg: dict) -> None:
             send_message(chat_id, f"Error stop job: `{exc}`")
         return
 
-    # Multimodal or Agentic Text Chat with live status bubble
+    # Multimodal or Agentic Text Chat
     status_msg_id = send_message(chat_id, "⏳ Memproses...", raw_plain=True)
     stop_typing = threading.Event()
     t_type = threading.Thread(target=keep_typing, args=(chat_id, stop_typing), daemon=True)
     t_type.start()
     try:
-        if msg.get("photo") or msg.get("document") or msg.get("voice") or msg.get("audio"):
-            edit_status_message(chat_id, status_msg_id, "📎 Mengunduh media & menganalisa...", raw_plain=True)
-            user_content, summary = build_multimodal_input(msg)
+        has_media = any(msg.get(k) for k in ("photo", "document", "voice", "audio", "video", "video_note", "animation"))
+        if has_media:
+            edit_status_message(chat_id, status_msg_id, "📎 Memproses media (optimasi cepat)...", raw_plain=True)
+            user_content, summary, tools_flag = build_multimodal_input(msg)
             if user_content is None:
                 edit_status_message(chat_id, status_msg_id, "Media tidak dikenali.", raw_plain=True)
                 return
-            reply = ask_9router(chat_id, user_content, history_summary=summary, status_msg_id=status_msg_id, enable_tools=False)
+            reply = ask_9router(chat_id, user_content, history_summary=summary, status_msg_id=status_msg_id, enable_tools=tools_flag)
         elif text:
             reply = ask_9router(chat_id, text, status_msg_id=status_msg_id, enable_tools=True)
         else:
@@ -1032,7 +1389,7 @@ def main() -> None:
         return
 
     time.sleep(5)
-    print(f"[tg-bot] Starting 24/7 Agentic MCP + Sandbox Telegram Bot -> {ROUTER_BASE} (default: {DEFAULT_MODEL})", flush=True)
+    print(f"[tg-bot] Starting Antigravity Mobile Edition -> {ROUTER_BASE} (default: {DEFAULT_MODEL})", flush=True)
 
     offset = 0
     while True:
