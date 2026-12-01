@@ -84,10 +84,10 @@ BOT_START_TS = time.time()
 SANDBOX_SEM = threading.Semaphore(2)
 FFMPEG_SEM = threading.Semaphore(2)
 FAILOVER_MODELS = (
+    "oc/deepseek-v4.1-flash-free",
+    "oc/mimo-v2.6-flash-free",
+    "oc/big-pickle",
     "worker-fast",
-    "oc/qwen3.6-plus-free",
-    "oc/deepseek-v4-flash-free",
-    "oc/minimax-m3-free",
     "ag/gemini-4-hydrogen-low",
 )
 
