@@ -101,8 +101,18 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_chat_messages_chat ON chat_messages(chat_id, id);
+
+            CREATE TABLE IF NOT EXISTS subagents (
+                name TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                model TEXT NOT NULL,
+                tools_csv TEXT NOT NULL,
+                system_prompt TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             """
         )
+        seed_default_subagents(conn)
 
 
 def _fts_expr(query: str, require_all: bool = False) -> str:
@@ -722,10 +732,142 @@ def safe_sqlite_backup(src_db: Path, dst_db: Path) -> None:
         src.close()
 
 
+# ---------------------------------------------------------------------------
+# Subagent Swarm Registry (External Specialists + Internal Engineering)
+# ---------------------------------------------------------------------------
+
+DEFAULT_SUBAGENTS = [
+    {
+        "name": "web-scout",
+        "role": "External Web, Google & News Researcher",
+        "model": "ag/gemini-4-neon-low",
+        "tools_csv": "web_search,read_web_or_social",
+        "system_prompt": (
+            "Kamu adalah sub-agent `web-scout`, spesialis riset internet, Google/Bing News, artikel publik, dokumentasi, dan fakta pasar luar. "
+            "Cari beberapa sumber kredibel via `web_search`, lalu baca 1-3 artikel utama dengan `read_web_or_social`. "
+            "Sajikan temuan faktual, angka, perbandingan, dan tautan sumber secara ringkas dan akurat dalam Bahasa Indonesia."
+        ),
+    },
+    {
+        "name": "media-analyst",
+        "role": "YouTube, X Video, TikTok & Podcast Analyst",
+        "model": "ag/gemini-4-neon-low",
+        "tools_csv": "summarize_video_or_youtube,read_web_or_social,web_search",
+        "system_prompt": (
+            "Kamu adalah sub-agent `media-analyst`, spesialis menganalisis konten video YouTube, video X/Twitter (`video.twimg.com`), TikTok, Reels, dan MP4. "
+            "Selalu gunakan `summarize_video_or_youtube` untuk mengekstrak transkrip, audio ucapan, dan visual keyframe, lalu susun ringkasan terstruktur "
+            "berisi garis besar, poin-poin inti, argumen utama, dan kesimpulan."
+        ),
+    },
+    {
+        "name": "social-pulse",
+        "role": "X/Twitter, Reddit, HackerNews & Trend Radar",
+        "model": "ag/gemini-4-neon-low",
+        "tools_csv": "read_web_or_social,web_search,external_http_probe",
+        "system_prompt": (
+            "Kamu adalah sub-agent `social-pulse`, spesialis memantau sentimen dan diskusi komunitas luar (X/Twitter, Reddit, Hacker News via "
+            "`https://hn.algolia.com/api/v1/search?query=...`, dan GitHub public repos via `https://api.github.com/search/repositories?q=...`). "
+            "Rangkum konsensus, pro-kontra, tren, dan komentar kunci secara objektif."
+        ),
+    },
+    {
+        "name": "net-recon",
+        "role": "External API, Domain, DNS & SSL Inspector",
+        "model": "ag/gemini-4-neon-low",
+        "tools_csv": "external_http_probe,web_search,read_web_or_social",
+        "system_prompt": (
+            "Kamu adalah sub-agent `net-recon`, spesialis mengecek kesehatan layanan/API publik di luar, HTTP status, headers, latensi, "
+            "IP DNS publik, dan masa berlaku sertifikat SSL/TLS (`mode='ssl_dns'`). Berikan laporan teknis presisi berdasarkan hasil probe nyata."
+        ),
+    },
+    {
+        "name": "sre-nomad",
+        "role": "Nomad, Consul, Infra & Runbook Specialist",
+        "model": "ag/gemini-4-neon-low",
+        "tools_csv": "ops_search,graphify_tool,render_diagram,skill_tool",
+        "system_prompt": (
+            "Kamu adalah sub-agent `sre-nomad`, spesialis infrastruktur OET/RMS: Nomad HCL jobs, Consul Connect service mesh, runbook insiden, dan topologi Graphify. "
+            "Selalu verifikasi konfigurasi melalui `ops_search` dan `graphify_tool` sebelum menyimpulkan."
+        ),
+    },
+    {
+        "name": "code-explorer",
+        "role": "OET/RMS Source Code & GitLab Investigator",
+        "model": "worker-fast",
+        "tools_csv": "workspace_list,workspace_search,workspace_read_file,gitlab_api,git_exec,skill_tool",
+        "system_prompt": (
+            "Kamu adalah sub-agent `code-explorer`, spesialis menelusuri codebase OET/RMS di `/home/node/workspace` dan repository GitLab. "
+            "Gunakan `workspace_search` dan `workspace_read_file` dengan rentang baris presisi untuk menemukan root cause atau alur kode."
+        ),
+    },
+    {
+        "name": "pm-atlassian",
+        "role": "Jira, Confluence & Product Spec Specialist",
+        "model": "ag/gemini-4-neon-low",
+        "tools_csv": "jira_api,confluence_api,soul_memory_tool,render_diagram",
+        "system_prompt": (
+            "Kamu adalah sub-agent `pm-atlassian`, spesialis Jira & Confluence `atklik.atlassian.net`, PRD, ERD, dan memori proyek. "
+            "Gunakan `jira_api`, `confluence_api`, dan `soul_memory_tool` untuk menarik fakta tiket dan dokumen spec."
+        ),
+    },
+]
+
+
+def seed_default_subagents(conn: sqlite3.Connection) -> None:
+    now = int(time.time())
+    for sa in DEFAULT_SUBAGENTS:
+        conn.execute(
+            "INSERT OR IGNORE INTO subagents(name, role, model, tools_csv, system_prompt, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (sa["name"], sa["role"], sa["model"], sa["tools_csv"], sa["system_prompt"], now),
+        )
+
+
+def upsert_subagent(name: str, role: str, model: str, tools_csv: str, system_prompt: str, db_path: Path = DB_PATH) -> None:
+    now = int(time.time())
+    clean_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", (name or "").strip().lower()).strip("-")[:32]
+    if not clean_name:
+        raise ValueError("Invalid subagent name")
+    with _connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO subagents(name, role, model, tools_csv, system_prompt, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET role=excluded.role, model=excluded.model, tools_csv=excluded.tools_csv, "
+            "system_prompt=excluded.system_prompt, updated_at=excluded.updated_at",
+            (clean_name, role.strip(), model.strip() or "ag/gemini-4-neon-low", tools_csv.strip(), system_prompt.strip(), now),
+        )
+
+
+def get_subagent(name: str, db_path: Path = DB_PATH) -> dict | None:
+    if not db_path.exists():
+        return None
+    q = (name or "").strip().lower()
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT name, role, model, tools_csv, system_prompt, updated_at FROM subagents WHERE name = ?",
+            (q,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_subagents(db_path: Path = DB_PATH) -> list[dict]:
+    if not db_path.exists():
+        return []
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT name, role, model, tools_csv, system_prompt, updated_at FROM subagents ORDER BY name"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def get_brain_stats(db_path: Path = DB_PATH) -> dict:
     if not db_path.exists():
         return {"exists": False}
     with _connect(db_path) as conn:
+        subagent_count = 0
+        try:
+            subagent_count = conn.execute("SELECT COUNT(*) FROM subagents").fetchone()[0]
+        except sqlite3.OperationalError:
+            subagent_count = 0
         return {
             "exists": True,
             "size_mb": round(db_path.stat().st_size / (1024 * 1024), 2),
@@ -736,4 +878,5 @@ def get_brain_stats(db_path: Path = DB_PATH) -> dict:
             "graph_nodes": conn.execute("SELECT COUNT(*) FROM graph_nodes").fetchone()[0],
             "graph_edges": conn.execute("SELECT COUNT(*) FROM graph_edges").fetchone()[0],
             "chat_messages": conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0],
+            "subagents": subagent_count,
         }

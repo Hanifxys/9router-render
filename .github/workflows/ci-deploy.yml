@@ -15,13 +15,15 @@ jobs:
       - name: Validate shell & Python scripts
         run: |
           sh -n entrypoint.sh
-          python3 -m py_compile sync_state.py
+          python3 -m py_compile brain_db.py sync_state.py telegram_bot.py
 
       - name: Dry-run Docker build check
         run: docker build --no-cache -t 9router-render:ci .
 
       - name: Trigger Render Deploy Hook (if configured)
-        if: ${{ secrets.RENDER_DEPLOY_HOOK_URL != '' }}
+        env:
+          DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        if: env.DEPLOY_HOOK != ''
         run: |
-          curl -fsSL -X POST "${{ secrets.RENDER_DEPLOY_HOOK_URL }}"
+          curl -fsSL -X POST "${DEPLOY_HOOK}"
           echo "Render Deploy Hook triggered successfully."

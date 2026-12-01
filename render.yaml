@@ -25,6 +25,8 @@ services:
         sync: false
       - key: TELEGRAM_DEFAULT_MODEL
         value: ag/gemini-4-neon-low
+      - key: KEEP_ALIVE_URL
+        value: https://ninerouter-private-gateway.onrender.com/login
       - key: TAILSCALE_AUTHKEY
         sync: false
       - key: TAILSCALE_HOSTNAME

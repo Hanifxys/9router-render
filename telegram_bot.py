@@ -9,21 +9,26 @@ Features:
   * Video / Video Note / GIF (ffmpeg 4 keyframes + 8kHz mono WAV)
   * Voice / Audio (ffmpeg 8kHz mono WAV fast-path)
   * Rich Documents (.pdf via pypdf, .docx/.xlsx XML extraction, code/.nomad/.hcl/.log) WITH full agentic tools enabled
-- Autonomous Tool-Calling (16 native tools, zero extra Node RAM):
+- Autonomous Tool-Calling (19 native tools + 7 SQLite Subagents, zero extra Node RAM):
   ops_search, graphify_tool, render_diagram, skill_tool, soul_memory_tool,
   workspace_list/search/read_file, jira_api, confluence_api, gitlab_api, git_exec,
-  sandbox_exec, web_search, read_web_or_social, summarize_video_or_youtube
-- Instant Hot-Reload (/update) & Workspace Refresh (/syncworkspace)
+  sandbox_exec, web_search, read_web_or_social, summarize_video_or_youtube,
+  external_http_probe, delegate_subagents, manage_subagents
+- Built-in 24/7 Public Edge Keep-Alive + Instant Hot-Reload (/update)
 """
 import base64
+import concurrent.futures
 import html
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -49,6 +54,7 @@ ROUTER_API_KEY = os.environ.get("ROUTER_API_KEY", "").strip()
 DEFAULT_MODEL = os.environ.get("TELEGRAM_DEFAULT_MODEL", "ag/gemini-4-neon-low").strip() or "ag/gemini-4-neon-low"
 MAX_HISTORY = 16
 MAX_TOOL_ITERATIONS = 14
+MAX_SUBAGENT_ITERATIONS = 6
 
 SANDBOX_DIR = Path(os.environ.get("SANDBOX_DIR", "/home/node/sandbox"))
 SANDBOX_LOGS = SANDBOX_DIR / "logs"
@@ -66,9 +72,13 @@ TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_FILE_API = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 RAW_REPO_BASE = "https://raw.githubusercontent.com/Hanifxys/9router-render/master"
 
+_KA_BASE = (os.environ.get("KEEP_ALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "https://ninerouter-private-gateway.onrender.com").strip().rstrip("/")
+PUBLIC_KEEPALIVE_URL = _KA_BASE if _KA_BASE.endswith("/login") else f"{_KA_BASE}/login"
+
 state_lock = threading.Lock()
 jobs: dict[int, dict] = {}
 job_counter = 0
+keepalive_state = {"ok": 0, "err": 0, "last_code": 0, "last_ms": 0, "last_time": "never", "last_error": ""}
 
 
 def load_secrets() -> dict:
@@ -1071,6 +1081,202 @@ def tool_summarize_video_or_youtube(url: str, focus: str = "") -> str:
             (tmp_dir / f"vid_frm_{tag}_{idx}.jpg").unlink(missing_ok=True)
 
 
+# ---------------------------------------------------------------------------
+# 24/7 Public Edge Keep-Alive & SSRF-Safe External HTTP/DNS/SSL Probe
+# ---------------------------------------------------------------------------
+
+def ping_render_edge_once() -> dict:
+    """Ping Render's public external HTTPS URL to keep the 15-min idle timer reset."""
+    target = f"{PUBLIC_KEEPALIVE_URL}?_ka={int(time.time())}"
+    t0 = time.perf_counter()
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    try:
+        req = urllib.request.Request(
+            target,
+            headers={"User-Agent": _WEB_UA, "Cache-Control": "no-cache, no-store"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            _ = resp.read(256)
+            code = int(resp.status)
+        ms = round((time.perf_counter() - t0) * 1000)
+        with state_lock:
+            keepalive_state["ok"] += 1
+            keepalive_state["last_code"] = code
+            keepalive_state["last_ms"] = ms
+            keepalive_state["last_time"] = now_str
+            keepalive_state["last_error"] = ""
+            snap = dict(keepalive_state)
+        return snap
+    except urllib.error.HTTPError as e:
+        ms = round((time.perf_counter() - t0) * 1000)
+        with state_lock:
+            keepalive_state["last_code"] = int(e.code)
+            keepalive_state["last_ms"] = ms
+            keepalive_state["last_time"] = now_str
+            if 200 <= e.code < 400:
+                keepalive_state["ok"] += 1
+                keepalive_state["last_error"] = ""
+            else:
+                keepalive_state["err"] += 1
+                keepalive_state["last_error"] = f"HTTP {e.code}"
+            snap = dict(keepalive_state)
+        return snap
+    except Exception as exc:
+        ms = round((time.perf_counter() - t0) * 1000)
+        with state_lock:
+            keepalive_state["err"] += 1
+            keepalive_state["last_code"] = 0
+            keepalive_state["last_ms"] = ms
+            keepalive_state["last_time"] = now_str
+            keepalive_state["last_error"] = str(exc)[:120]
+            snap = dict(keepalive_state)
+        return snap
+
+
+def keep_render_awake_loop() -> None:
+    """In-process public-edge keepalive every 240s (4m) so Render stays warm 24/7."""
+    time.sleep(20)
+    while True:
+        try:
+            snap = ping_render_edge_once()
+            if snap.get("ok", 0) <= 2 or snap.get("err", 0) > 0:
+                print(
+                    f"[keepalive] {PUBLIC_KEEPALIVE_URL} -> HTTP {snap['last_code']} "
+                    f"({snap['last_ms']} ms | ok={snap['ok']}, err={snap['err']})",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[keepalive] Loop error: {exc}", flush=True)
+        time.sleep(240)
+
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _resolve_and_check_public_host(hostname: str) -> tuple[bool, list[str], str]:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, [], "Hostname kosong"
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".arpa")):
+        return False, [], f"Host internal/lokal diblokir: {host}"
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception as exc:
+        return False, [], f"DNS lookup gagal untuk '{host}': {exc}"
+
+    ips: list[str] = []
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False, [], f"IP tidak valid: {raw_ip}"
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+            or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET)
+        ):
+            return False, [], f"Akses ke IP non-publik diblokir oleh SSRF guard ({raw_ip})"
+        if raw_ip not in ips:
+            ips.append(raw_ip)
+
+    if not ips:
+        return False, [], f"Tidak ada record IP ditemukan untuk '{host}'"
+    return True, ips, ""
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"Blocked redirect scheme: {parsed.scheme}")
+        ok, _, reason = _resolve_and_check_public_host(parsed.hostname or "")
+        if not ok:
+            raise ValueError(reason)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def tool_external_http_probe(target: str, mode: str = "http") -> str:
+    raw = (target or "").strip()
+    if not raw:
+        return "Error: target URL atau hostname kosong."
+    url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    ok, ips, reason = _resolve_and_check_public_host(host)
+    if not ok:
+        return f"Blocked by SSRF guard: {reason}"
+
+    m = (mode or "http").strip().lower()
+    if m in ("ssl_dns", "ssl", "dns", "tls"):
+        port = parsed.port or 443
+        t0 = time.perf_counter()
+        lines = [
+            f"Target: {host}:{port}",
+            f"Public DNS IPs: {', '.join(ips[:8])}",
+        ]
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection((host, port), timeout=10) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                    cert = ssock.getpeercert() or {}
+                    ms = round((time.perf_counter() - t0) * 1000)
+                    subj = dict(x[0] for x in cert.get("subject", ()))
+                    issuer = dict(x[0] for x in cert.get("issuer", ()))
+                    sans = [v for k, v in cert.get("subjectAltName", ()) if k == "DNS"][:8]
+                    lines.extend([
+                        f"TLS Version: {ssock.version()} ({ms} ms)",
+                        f"Subject CN: {subj.get('commonName', '-')}",
+                        f"Issuer: {issuer.get('organizationName', issuer.get('commonName', '-'))}",
+                        f"Valid From: {cert.get('notBefore', '-')}",
+                        f"Valid Until (notAfter): {cert.get('notAfter', '-')}",
+                        f"SANs: {', '.join(sans) if sans else '-'}",
+                    ])
+        except Exception as exc:
+            lines.append(f"TLS/SSL check note: {exc}")
+        return "\n".join(lines)
+
+    t0 = time.perf_counter()
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": _WEB_UA, "Accept": "application/json, text/html, text/plain, */*;q=0.8"},
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=15) as resp:
+            raw_bytes = resp.read(128 * 1024)
+            ms = round((time.perf_counter() - t0) * 1000)
+            ctype = resp.headers.get("Content-Type", "")
+            server = resp.headers.get("Server", "-")
+            text_body = raw_bytes.decode("utf-8", errors="replace")
+            if "json" in ctype.lower() or text_body.lstrip().startswith(("{", "[")):
+                try:
+                    pretty = json.dumps(json.loads(text_body), ensure_ascii=False, indent=2)
+                    preview = pretty[:5200]
+                except Exception:
+                    preview = text_body[:5200]
+            elif "html" in ctype.lower():
+                preview = _strip_html_readable(text_body)[:5200]
+            else:
+                preview = text_body[:5200]
+            return (
+                f"HTTP {resp.status} ({ms} ms) | Final URL: {resp.geturl()}\n"
+                f"Public IPs: {', '.join(ips[:4])} | Server: {server} | Content-Type: {ctype}\n\n"
+                f"{preview}"
+            )[:6500]
+    except urllib.error.HTTPError as e:
+        ms = round((time.perf_counter() - t0) * 1000)
+        err_preview = e.read(4096).decode("utf-8", errors="replace")
+        return f"HTTP {e.code} ({ms} ms) | URL: {url} | Public IPs: {', '.join(ips[:4])}\n\n{err_preview[:2500]}"
+    except Exception as exc:
+        return f"Probe error ({url}): {exc}"
+
 
 OPENAI_TOOLS = [
     {
@@ -1312,7 +1518,68 @@ OPENAI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "external_http_probe",
+            "description": "Uji endpoint HTTP/API publik di luar (HN Algolia, GitHub API, webhook/status API, dll.) atau cek DNS IP publik & masa berlaku sertifikat SSL/TLS domain (`mode='ssl_dns'`). Dilengkapi proteksi anti-SSRF.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "URL HTTP/HTTPS publik atau domain (mis. 'github.com' atau 'https://hn.algolia.com/api/v1/search?query=ai')"},
+                    "mode": {"type": "string", "enum": ["http", "ssl_dns"], "description": "'http' untuk GET API/halaman publik, 'ssl_dns' untuk cek DNS + sertifikat SSL"},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_subagents",
+            "description": "Jalankan 1 s/d 4 sub-agent spesialis secara PARALEL untuk tugas kompleks atau riset dunia luar multi-sudut pandang (mis. `web-scout`, `media-analyst`, `social-pulse`, `net-recon`, plus internal `sre-nomad`, `code-explorer`, `pm-atlassian`).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "Daftar tugas paralel (1-4 item) berisi nama sub-agent dan instruksi lengkapnya.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "agent": {"type": "string", "description": "Nama sub-agent (web-scout, media-analyst, social-pulse, net-recon, sre-nomad, code-explorer, pm-atlassian, atau nama custom)"},
+                                "task": {"type": "string", "description": "Instruksi spesifik beserta URL/query yang harus dikerjakan sub-agent"},
+                            },
+                            "required": ["agent", "task"],
+                        },
+                    },
+                },
+                "required": ["tasks"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_subagents",
+            "description": "Lihat daftar semua sub-agent spesialis di SQLite (`list`/`get`) atau buat/perbarui sub-agent baru (`upsert`, misal `crypto-watcher`, `finance-analyst`).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "get", "upsert"]},
+                    "name": {"type": "string", "description": "Nama sub-agent lowercase dengan strip (mis. 'finance-scout')"},
+                    "role": {"type": "string", "description": "Peran singkat sub-agent"},
+                    "model": {"type": "string", "description": "Model default (default 'ag/gemini-4-neon-low' atau 'worker-fast')"},
+                    "tools_csv": {"type": "string", "description": "Daftar tool dipisah koma, mis. 'web_search,read_web_or_social,external_http_probe'"},
+                    "system_prompt": {"type": "string", "description": "Instruksi sistem khusus untuk sub-agent ini"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
+
+FORBIDDEN_SUBAGENT_TOOLS = {"delegate_subagents", "manage_subagents"}
 
 TOOL_STATUS_LABELS = {
     "ops_search": "🛰️ Mencari di Nomad/Consul/Runbook Brain...",
@@ -1331,10 +1598,150 @@ TOOL_STATUS_LABELS = {
     "web_search": "🌐 Mencari artikel & info di Google/Web...",
     "read_web_or_social": "📰 Membaca artikel / postingan medsos...",
     "summarize_video_or_youtube": "🎬 Mengekstrak & merangkum isi video/YouTube...",
+    "external_http_probe": "📡 Memeriksa API/Domain/SSL publik...",
+    "delegate_subagents": "🐝 Mengorkestrasi Sub-Agent Swarm secara paralel...",
+    "manage_subagents": "🛠️ Mengelola Registry Sub-Agent SQLite...",
 }
 
 
-def execute_tool_call(chat_id: int, name: str, args_raw: str) -> str:
+def tool_manage_subagents(action: str, name: str = "", role: str = "", model: str = "", tools_csv: str = "", system_prompt: str = "") -> str:
+    act = (action or "list").strip().lower()
+    if act == "get":
+        sa = brain_db.get_subagent(name, db_path=DB_PATH)
+        return json.dumps(sa, ensure_ascii=False, indent=2) if sa else f"Sub-agent '{name}' tidak ditemukan."
+    if act == "upsert":
+        if not ALLOWED_IDS:
+            return "Blocked: membuat/mengubah sub-agent memerlukan TELEGRAM_ALLOWED_USER_IDS."
+        valid_tool_names = {t["function"]["name"] for t in OPENAI_TOOLS} - FORBIDDEN_SUBAGENT_TOOLS
+        requested = [x.strip() for x in (tools_csv or "web_search,read_web_or_social").split(",") if x.strip()]
+        filtered = [x for x in requested if x in valid_tool_names]
+        if not filtered:
+            filtered = ["web_search", "read_web_or_social"]
+        if not (name and role and system_prompt):
+            return "Error: `name`, `role`, dan `system_prompt` wajib diisi saat upsert sub-agent."
+        brain_db.upsert_subagent(
+            name=name,
+            role=role,
+            model=(model or DEFAULT_MODEL).strip(),
+            tools_csv=",".join(filtered),
+            system_prompt=system_prompt,
+            db_path=DB_PATH,
+        )
+        return f"Sub-agent `{name}` tersimpan di SQLite Brain dengan tools: `{', '.join(filtered)}`."
+    rows = brain_db.list_subagents(db_path=DB_PATH)
+    return json.dumps(rows, ensure_ascii=False, indent=2)[:6500]
+
+
+def run_single_subagent(chat_id: int, agent_name: str, task_prompt: str) -> str:
+    """Execute one scoped specialist subagent with its own tool subset and zero dead-end fallback."""
+    t0 = time.perf_counter()
+    clean_name = (agent_name or "").strip().lower()
+    spec = brain_db.get_subagent(clean_name, db_path=DB_PATH)
+    if not spec:
+        all_agents = brain_db.list_subagents(db_path=DB_PATH)
+        names = ", ".join(a["name"] for a in all_agents)
+        return f"Sub-agent `{agent_name}` tidak ditemukan. Sub-agent tersedia: {names}"
+
+    allowed_tools = {t.strip() for t in spec["tools_csv"].split(",") if t.strip()} - FORBIDDEN_SUBAGENT_TOOLS
+    scoped_schemas = [t for t in OPENAI_TOOLS if t["function"]["name"] in allowed_tools]
+    sub_sys_prompt = (
+        f"{spec['system_prompt']}\n\n"
+        f"[SUB-AGENT EXECUTION RULES]\n"
+        f"- Identitas: `{spec['name']}` ({spec['role']}).\n"
+        f"- Tool tersedia: {', '.join(sorted(allowed_tools)) or '(none)'}.\n"
+        f"- Bekerjalah fokus hanya pada tugas ini, verifikasi data dengan tool bila tersedia, lalu jawab padat dan akurat dalam Bahasa Indonesia."
+    )
+    messages = [
+        {"role": "system", "content": sub_sys_prompt},
+        {"role": "user", "content": (task_prompt or "").strip()},
+    ]
+    headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
+    sub_model = (spec.get("model") or DEFAULT_MODEL).strip()
+    seen_calls: dict[str, int] = {}
+
+    for step in range(MAX_SUBAGENT_ITERATIONS):
+        payload: dict = {"model": sub_model, "messages": messages, "stream": False}
+        if scoped_schemas:
+            payload["tools"] = scoped_schemas
+            payload["tool_choice"] = "auto"
+
+        resp = None
+        last_err = ""
+        for cand_model in (sub_model, DEFAULT_MODEL):
+            payload["model"] = cand_model
+            try:
+                resp = http_json(f"{ROUTER_BASE}/chat/completions", payload=payload, headers=headers, timeout=120)
+                sub_model = cand_model
+                break
+            except Exception as exc:
+                last_err = str(exc)
+        if resp is None:
+            return f"### Sub-Agent `{spec['name']}` error\nGagal memanggil model ({last_err})."
+
+        msg_obj = (resp.get("choices") or [{}])[0].get("message", {})
+        tool_calls = msg_obj.get("tool_calls") or []
+        if tool_calls:
+            messages.append({"role": "assistant", "content": msg_obj.get("content") or "", "tool_calls": tool_calls})
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                tname = fn.get("name", "")
+                targs = fn.get("arguments", "{}")
+                if tname not in allowed_tools:
+                    res_str = f"Tool `{tname}` tidak diizinkan untuk sub-agent `{spec['name']}`."
+                else:
+                    sig = f"{tname}:{targs}"
+                    seen_calls[sig] = seen_calls.get(sig, 0) + 1
+                    if seen_calls[sig] > 2:
+                        res_str = "Duplicate call blocked: gunakan hasil tool yang sudah ada di atas."
+                    else:
+                        res_str = execute_tool_call(chat_id, tname, targs, status_msg_id=None)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", f"sub_{step}_{tname}"),
+                    "content": res_str,
+                })
+            continue
+
+        ans = (msg_obj.get("content") or "").strip() or _synthesize_without_tools(sub_model, messages, headers, system_prompt=sub_sys_prompt)
+        elapsed = round(time.perf_counter() - t0, 1)
+        return f"### Hasil Sub-Agent `{spec['name']}` ({spec['role']}) [{elapsed}s]\n{ans[:4200]}"
+
+    ans = _synthesize_without_tools(sub_model, messages, headers, system_prompt=sub_sys_prompt)
+    elapsed = round(time.perf_counter() - t0, 1)
+    return f"### Hasil Sub-Agent `{spec['name']}` ({spec['role']}) [{elapsed}s]\n{ans[:4200]}"
+
+
+def tool_delegate_subagents(chat_id: int, status_msg_id: int | None, tasks: list[dict]) -> str:
+    if not isinstance(tasks, list) or not tasks:
+        return "Error: `tasks` harus berupa daftar minimal 1 tugas sub-agent."
+    capped = [t for t in tasks[:4] if isinstance(t, dict) and t.get("agent") and t.get("task")]
+    if not capped:
+        return "Error: format `tasks` tidak valid. Gunakan list of `{agent, task}`."
+
+    names = [str(t["agent"]).strip() for t in capped]
+    if status_msg_id is not None:
+        edit_status_message(chat_id, status_msg_id, f"🐝 Sub-Agent Swarm bekerja paralel ({len(capped)}x): {', '.join(names)}...", raw_plain=True)
+
+    t0 = time.perf_counter()
+    results: list[str] = [""] * len(capped)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(capped))) as pool:
+        fut_map = {
+            pool.submit(run_single_subagent, chat_id, str(item["agent"]), str(item["task"])): idx
+            for idx, item in enumerate(capped)
+        }
+        for fut in concurrent.futures.as_completed(fut_map):
+            idx = fut_map[fut]
+            try:
+                results[idx] = fut.result(timeout=150)
+            except Exception as exc:
+                results[idx] = f"### Sub-Agent `{capped[idx]['agent']}` error\n{exc}"
+
+    total_s = round(time.perf_counter() - t0, 1)
+    combined = f"[SWARM FAN-OUT SELESAI | {len(capped)} sub-agent paralel dalam {total_s}s]\n\n" + "\n\n".join(results)
+    return combined[:14000]
+
+
+def execute_tool_call(chat_id: int, name: str, args_raw: str, status_msg_id: int | None = None) -> str:
     try:
         args = json.loads(args_raw) if args_raw else {}
     except Exception:
@@ -1372,6 +1779,19 @@ def execute_tool_call(chat_id: int, name: str, args_raw: str) -> str:
             return tool_read_web_or_social(args.get("url", ""))
         if name == "summarize_video_or_youtube":
             return tool_summarize_video_or_youtube(args.get("url", ""), args.get("focus", ""))
+        if name == "external_http_probe":
+            return tool_external_http_probe(args.get("target", ""), args.get("mode", "http"))
+        if name == "delegate_subagents":
+            return tool_delegate_subagents(chat_id, status_msg_id, args.get("tasks") or [])
+        if name == "manage_subagents":
+            return tool_manage_subagents(
+                args.get("action", "list"),
+                args.get("name", ""),
+                args.get("role", ""),
+                args.get("model", ""),
+                args.get("tools_csv", ""),
+                args.get("system_prompt", ""),
+            )
         return f"Unknown tool: {name}"
     except Exception as exc:
         return f"Tool {name} error: {exc}"
@@ -1383,20 +1803,23 @@ def execute_tool_call(chat_id: int, name: str, args_raw: str) -> str:
 
 def build_system_prompt() -> str:
     soul = brain_db.get_soul_prompt(DB_PATH)
+    subagents = brain_db.list_subagents(DB_PATH)
+    sa_lines = "\n".join(f"  * `{a['name']}` ({a['role']}) -> [{a['tools_csv']}]" for a in subagents)
     return (
         f"{soul}\n\n"
+        "[SUB-AGENT SWARM ROSTER (Panggil paralel lewat `delegate_subagents`)]\n"
+        f"{sa_lines}\n\n"
         "[TOOLS & WORKFLOW RULES]\n"
-        "- **YouTube / Video / X Video / TikTok / Reels / .mp4:** WAJIB panggil `summarize_video_or_youtube` CUKUP 1 KALI! Jika user mengirim pertanyaan lanjutan seperti 'rangkum isi videonya' atau 'jelasin garis besar fullnya', langsung ambil URL video (`video.twimg.com`, `x.com`, `youtube.com`, `youtu.be`) dari riwayat chat sebelumnya.\n"
-        "- **Artikel Web / Berita / X Post / Reddit:** WAJIB panggil `read_web_or_social`. Jika butuh cari topik dari Google/berita dulu, panggil `web_search`.\n"
-        "- **DILARANG KERAS** memanggil `sandbox_exec` berulang kali untuk mendownload/memparsing tweet, artikel web, atau file `.mp4` — selalu gunakan `summarize_video_or_youtube` atau `read_web_or_social`!\n"
-        "- Gunakan `ops_search` untuk cek konfigurasi Nomad HCL, Consul service, runbook, atau infra OET/RMS dalam <2ms.\n"
-        "- Gunakan `graphify_tool` untuk melihat dependensi antar service/repo atau kirim peta interaktif (`export_html`).\n"
-        "- Gunakan `render_diagram` (`mermaid` -> PNG, atau `drawio` -> `.drawio`) setiap kali user meminta diagram arsitektur/flow/ERD.\n"
-        "- Gunakan `skill_tool`, `soul_memory_tool`, `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec`, dan `sandbox_exec` sesuai kebutuhan engineering."
+        "- **Hal Dunia Luar Kompleks / Multi-Sumber:** Gunakan `delegate_subagents` secara PARALEL (mis. gabungkan `web-scout` + `social-pulse` + `media-analyst` + `net-recon`) saat user meminta riset mendalam, komparasi, sentimen komunitas (Reddit/HN/X), atau audit layanan luar!\n"
+        "- **Video Tunggal / YouTube / X Video / TikTok / .mp4:** Panggil langsung `summarize_video_or_youtube` 1x (lebih cepat). Untuk pertanyaan lanjutan ('rangkum isi videonya'), ambil URL video dari riwayat chat.\n"
+        "- **Artikel Web / Berita / X / Reddit Tunggal:** Panggil `read_web_or_social` atau `web_search` secara langsung. Gunakan `external_http_probe` untuk API publik & cek DNS/SSL domain.\n"
+        "- **Sub-Agent Custom:** Jika user meminta dibuatkan sub-agent spesialis baru, gunakan `manage_subagents(action='upsert', ...)`.\n"
+        "- **DILARANG KERAS** memanggil `sandbox_exec` berulang kali untuk scraping web/tweet/video `.mp4` — gunakan tools riset/sub-agent di atas!\n"
+        "- **Internal OET/RMS & DevOps:** Gunakan `ops_search`, `graphify_tool`, `render_diagram`, `skill_tool`, `soul_memory_tool`, `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec`, `sandbox_exec` (atau delegasikan ke `sre-nomad`, `code-explorer`, `pm-atlassian`)."
     )
 
 
-def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers: dict) -> str:
+def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers: dict, system_prompt: str | None = None) -> str:
     """Guaranteed final synthesis pass with tools stripped so tool loops never dead-end."""
     synth_instruction = (
         "[FINAL SYNTHESIS REQUIRED] Jangan memanggil tool lagi. "
@@ -1429,10 +1852,11 @@ def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers:
         f"Permintaan user: {user_orig}\n\n"
         f"Data yang sudah dikumpulkan:\n" + "\n---\n".join(collected[-6:]) + f"\n\n{synth_instruction}"
     )
+    sys_msg = system_prompt or build_system_prompt()
     try:
         resp2 = http_json(
             f"{ROUTER_BASE}/chat/completions",
-            payload={"model": model, "messages": [{"role": "system", "content": build_system_prompt()}, {"role": "user", "content": flat_prompt}], "stream": False},
+            payload={"model": model, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": flat_prompt}], "stream": False},
             headers=headers,
             timeout=180,
         )
@@ -1502,9 +1926,10 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                         f"Gunakan hasil sebelumnya yang sudah ada di konteks dan langsung jawab user."
                     )
                 else:
-                    label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
-                    edit_status_message(chat_id, status_msg_id, label, raw_plain=True)
-                    result_str = execute_tool_call(chat_id, tname, targs)
+                    if status_msg_id is not None:
+                        label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
+                        edit_status_message(chat_id, status_msg_id, label, raw_plain=True)
+                    result_str = execute_tool_call(chat_id, tname, targs, status_msg_id=status_msg_id)
                 messages_to_send.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"call_{step}_{tname}"),
@@ -1516,7 +1941,8 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
         brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
         return reply
 
-    edit_status_message(chat_id, status_msg_id, "🧠 Menyusun rangkuman akhir dari seluruh data...", raw_plain=True)
+    if status_msg_id is not None:
+        edit_status_message(chat_id, status_msg_id, "🧠 Menyusun rangkuman akhir dari seluruh data...", raw_plain=True)
     reply = _synthesize_without_tools(model, messages_to_send, headers)
     brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
     return reply
@@ -1826,14 +2252,18 @@ def show_mcp_status(chat_id: int) -> None:
     secrets = load_secrets()
     ws_count = sum(1 for _ in WORKSPACE_DIR.rglob("*") if _.is_file()) if WORKSPACE_DIR.exists() else 0
     stats = brain_db.get_brain_stats(DB_PATH)
+    with state_lock:
+        ka = dict(keepalive_state)
+    ka_str = f"OK={ka['ok']} ERR={ka['err']} | Last HTTP {ka['last_code']} ({ka['last_ms']} ms @ {ka['last_time']})"
     msg = (
-        f"**Status SQLite Brain, MCP & Workspace Cloud:**\n"
-        f"- **SQLite Brain (`agent_brain.db`):** `{stats.get('size_mb', 0)} MB` | Soul `{stats.get('soul', 0)}` | Skills `{stats.get('skills', 0)}` | Nomad/Ops `{stats.get('ops_docs', 0)}` | Memories `{stats.get('memories', 0)}`\n"
+        f"**Status SQLite Brain, Swarm, Keep-Alive & MCP:**\n"
+        f"- **SQLite Brain (`agent_brain.db`):** `{stats.get('size_mb', 0)} MB` | Soul `{stats.get('soul', 0)}` | Skills `{stats.get('skills', 0)}` | Subagents `{stats.get('subagents', 0)}` | Nomad/Ops `{stats.get('ops_docs', 0)}` | Memories `{stats.get('memories', 0)}`\n"
         f"- **Graphify Knowledge Graph:** `{stats.get('graph_nodes', 0)}` nodes | `{stats.get('graph_edges', 0)}` edges\n"
+        f"- **Public Edge Keep-Alive (4m):** `{ka_str}`\n"
         f"- **Workspace OET/RMS/Klik:** `{ws_count}` files di `/home/node/workspace`\n"
         f"- **Jira & Confluence (`atklik`):** {'Connected' if secrets.get('ATLASSIAN_API_TOKEN') else 'Missing Token'}\n"
         f"- **GitLab & Git CLI:** {'Connected' if secrets.get('GITLAB_PERSONAL_ACCESS_TOKEN') else 'Missing Token'}\n"
-        f"- **Multimodal Engines:** `ffmpeg` + `pypdf` + `mermaid.ink` + `drawio`"
+        f"- **Multimodal & External Engines:** `ffmpeg` + `yt-dlp` + `youtube-transcript-api` + `pypdf` + `r.jina.ai` + `fxtwitter`"
     )
     send_message(chat_id, msg)
 
@@ -1899,21 +2329,25 @@ def handle_message(msg: dict) -> None:
         send_message(
             chat_id,
             f"**9Router Antigravity Mobile Edition** (`{active}`)\n"
-            f"SQLite Brain: `{stats.get('skills', 0)}` Skills | `{stats.get('ops_docs', 0)}` Nomad/Ops | `{stats.get('graph_nodes', 0)}` Graph Nodes\n\n"
+            f"SQLite Brain: `{stats.get('skills', 0)}` Skills | `{stats.get('subagents', 0)}` Subagents | `{stats.get('ops_docs', 0)}` Nomad/Ops | `{stats.get('graph_nodes', 0)}` Graph Nodes\n\n"
             f"**Model & Speed:**\n"
             f"- `/neon` — `ag/gemini-4-neon-low` *(Default super cepat)*\n"
             f"- `/fast` — `worker-fast` *(Neon Medium + Hydrogen)*\n"
             f"- `/planner` — `frontier-planner` *(Claude 5.5 + Carbon `87.3 tok/s`)*\n"
             f"- `/turbo` — `ag/gemini-4-hydrogen-low` *(`21.9 tok/s`)*\n"
-            f"- `/bench` — tes SQLite + latency 9Router\n\n"
+            f"- `/bench` | `/keepalive` — tes 9Router & status Render 24/7 ping\n\n"
+            f"**Sub-Agent Swarm & Dunia Luar:**\n"
+            f"- `/agents` — lihat semua sub-agent (`web-scout`, `media-analyst`, `social-pulse`, `net-recon`, `sre-nomad`, `code-explorer`, `pm-atlassian`)\n"
+            f"- `/agent <nama> <tugas>` — panggil sub-agent spesifik secara langsung\n"
+            f"- `/swarm <tugas>` — kerahkan multi sub-agent paralel\n"
+            f"- `/rangkum <url>` | `/yt <url>` — rangkum YouTube, video X, TikTok, artikel web\n"
+            f"- `/web <query>` | `/search <query>` — cari berita & artikel dari Google/Web\n\n"
             f"**Brain, Nomad & Design:**\n"
             f"- `/soul` | `/soul set <key> <val>` — lihat/ubah Soul agent\n"
             f"- `/skills [query]` | `/skill <nama>` — cari/buka 108+ skill\n"
             f"- `/nomad <query>` — cari instan Nomad HCL/Consul/Runbook\n"
             f"- `/graph [query]` — Graphify dependensi + kirim peta HTML interaktif\n"
             f"- `/design <topik>` — buat diagram arsitektur PNG langsung ke chat\n"
-            f"- `/rangkum <url>` | `/yt <url>` — rangkum YouTube, video X, TikTok, artikel web\n"
-            f"- `/web <query>` | `/search <query>` — cari berita & artikel dari Google/Web\n"
             f"- `/mcp` | `/syncworkspace` | `/update` | `/reset`\n\n"
             f"**Multimodal & Sandbox:**\n"
             f"Kirim langsung **Foto, Video, Voice Note, PDF, DOCX, XLSX, atau Kode**!\n"
@@ -1948,6 +2382,64 @@ def handle_message(msg: dict) -> None:
 
     if text in ("/mcp", "/brain"):
         show_mcp_status(chat_id)
+        return
+
+    if text == "/keepalive":
+        msg_id = send_message(chat_id, f"⏳ Mengecek Render Public Edge ({PUBLIC_KEEPALIVE_URL})...", raw_plain=True)
+        snap = ping_render_edge_once()
+        edit_status_message(
+            chat_id,
+            msg_id,
+            f"**Render Public-Edge Keep-Alive Status:**\n"
+            f"- **Target URL:** `{PUBLIC_KEEPALIVE_URL}`\n"
+            f"- **Last Ping:** HTTP `{snap['last_code']}` ({snap['last_ms']} ms @ `{snap['last_time']}`)\n"
+            f"- **Counter:** OK `{snap['ok']}` | ERR `{snap['err']}`"
+            + (f"\n- **Last Error:** `{snap['last_error']}`" if snap.get("last_error") else ""),
+        )
+        return
+
+    if text == "/agents":
+        rows = brain_db.list_subagents(DB_PATH)
+        lines = [f"**Sub-Agent Swarm Roster ({len(rows)} aktif di SQLite):**"]
+        for a in rows:
+            lines.append(f"- `{a['name']}` — *{a['role']}* (`{a['model']}`)\n  Tools: `{a['tools_csv']}`")
+        lines.append("\nContoh: `/agent web-scout tren Go 2026` atau `/swarm bandingkan React vs Svelte + cek reddit & web`")
+        send_message(chat_id, "\n".join(lines))
+        return
+
+    if text.startswith("/agent "):
+        rest = text[len("/agent "):].strip()
+        parts = rest.split(" ", 1)
+        if len(parts) < 2 or not parts[1].strip():
+            send_message(chat_id, "Format: `/agent <nama-subagent> <tugas>`\nKetik `/agents` untuk lihat daftar nama sub-agent.")
+            return
+        sa_name, sa_task = parts[0].strip().lower(), parts[1].strip()
+        status_msg_id = send_message(chat_id, f"🐝 Menjalankan sub-agent `{sa_name}`...", raw_plain=True)
+        stop_typing = threading.Event()
+        threading.Thread(target=keep_typing, args=(chat_id, stop_typing), daemon=True).start()
+        try:
+            reply = run_single_subagent(chat_id, sa_name, sa_task)
+        finally:
+            stop_typing.set()
+        edit_status_message(chat_id, status_msg_id, reply)
+        return
+
+    if text.startswith("/swarm "):
+        goal = text[len("/swarm "):].strip()
+        status_msg_id = send_message(chat_id, "🐝 Mengorkestrasi Sub-Agent Swarm paralel...", raw_plain=True)
+        stop_typing = threading.Event()
+        threading.Thread(target=keep_typing, args=(chat_id, stop_typing), daemon=True).start()
+        try:
+            swarm_prompt = (
+                f"Tugas multi-agen untuk dikerjakan secara PARALEL: {goal}\n"
+                f"WAJIB pecah tugas menjadi 2-4 sub-tugas dan panggil tool `delegate_subagents` (gunakan sub-agent paling relevan seperti "
+                f"`web-scout`, `media-analyst`, `social-pulse`, `net-recon`, `sre-nomad`, `code-explorer`, `pm-atlassian`), "
+                f"lalu gabungkan semua temuan menjadi jawaban lengkap dan terstruktur."
+            )
+            reply = ask_9router(chat_id, swarm_prompt, history_summary=text, status_msg_id=status_msg_id, enable_tools=True)
+        finally:
+            stop_typing.set()
+        edit_status_message(chat_id, status_msg_id, reply)
         return
 
     if text == "/update":
@@ -2121,9 +2613,12 @@ def handle_message(msg: dict) -> None:
 
 
 def main() -> None:
+    threading.Thread(target=keep_render_awake_loop, daemon=True).start()
+
     if not BOT_TOKEN:
-        print("[tg-bot] TELEGRAM_BOT_TOKEN not set; Telegram bridge disabled.", flush=True)
-        return
+        print("[tg-bot] TELEGRAM_BOT_TOKEN not set; keepalive loop active, Telegram bridge disabled.", flush=True)
+        while True:
+            time.sleep(60)
 
     time.sleep(5)
     print(f"[tg-bot] Starting Antigravity Mobile Edition -> {ROUTER_BASE} (default: {DEFAULT_MODEL})", flush=True)

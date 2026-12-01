@@ -2,8 +2,8 @@ name: Keep-Alive 24/7 Ping (Render Free Tier)
 
 on:
   schedule:
-    # Ping every 10 minutes to prevent Render Free Tier 15-min idle spin-down
-    - cron: '*/10 * * * *'
+    # Ping every 5 minutes to stay well under Render Free Tier's 15-min idle spin-down
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -14,8 +14,9 @@ jobs:
         env:
           TARGET_URL: ${{ vars.RENDER_SERVICE_URL || 'https://ninerouter-private-gateway.onrender.com/login' }}
         run: |
-          echo "Pinging ${TARGET_URL}..."
-          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 30 "${TARGET_URL}" || echo "000")
+          PING_URL="${TARGET_URL}?_gh=$(date +%s)"
+          echo "Pinging ${PING_URL}..."
+          STATUS=$(curl -sS -L -H "Cache-Control: no-cache, no-store" -o /dev/null -w "%{http_code}" --retry 4 --retry-delay 8 --max-time 65 "${PING_URL}" || echo "000")
           echo "HTTP Status: ${STATUS}"
           if [ "${STATUS}" -ge 200 ] && [ "${STATUS}" -lt 400 ]; then
             echo "Service is awake and healthy!"

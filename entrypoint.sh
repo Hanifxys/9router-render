@@ -48,10 +48,28 @@ WATCH_PID=$!
 python3 /app/telegram_bot.py &
 TG_PID=$!
 
+# 5b. Built-in 24/7 Public Edge Keep-Alive (prevents Render 15m idle spin-down even if GitHub Actions cron is off)
+(
+  sleep 25
+  KA_BASE="${KEEP_ALIVE_URL:-${RENDER_EXTERNAL_URL:-https://ninerouter-private-gateway.onrender.com}}"
+  KA_BASE="${KA_BASE%/}"
+  case "${KA_BASE}" in
+    */login) KA_TARGET="${KA_BASE}" ;;
+    *) KA_TARGET="${KA_BASE}/login" ;;
+  esac
+  echo "[keepalive] Public edge self-ping active -> ${KA_TARGET} (every 240s)"
+  while true; do
+    curl -fsS -A "Mozilla/5.0 (9Router-KeepAlive)" -H "Cache-Control: no-cache, no-store" --max-time 20 "${KA_TARGET}?_shka=$(date +%s)" >/dev/null 2>&1 || true
+    sleep 240
+  done
+) &
+KA_PID=$!
+
 # 6. Graceful shutdown hook to flush final state backup before Render spins down container
 cleanup() {
   echo "[entrypoint] Caught termination signal, flushing final state backup..."
   python3 /app/sync_state.py backup || true
+  [ -n "${KA_PID}" ] && kill "${KA_PID}" 2>/dev/null || true
   [ -n "${TG_PID}" ] && kill "${TG_PID}" 2>/dev/null || true
   [ -n "${WATCH_PID}" ] && kill "${WATCH_PID}" 2>/dev/null || true
   [ -n "${CF_PID}" ] && kill "${CF_PID}" 2>/dev/null || true
