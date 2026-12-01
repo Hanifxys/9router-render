@@ -3,7 +3,7 @@ services:
     name: 9router-private-gateway
     runtime: docker
     plan: free
-    region: singapore
+    region: oregon
     autoDeploy: true
     healthCheckPath: /login
     envVars:
