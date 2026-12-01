@@ -52,8 +52,8 @@ ROUTER_PORT = os.environ.get("PORT", "10000")
 ROUTER_BASE = f"http://127.0.0.1:{ROUTER_PORT}/v1"
 ROUTER_API_KEY = os.environ.get("ROUTER_API_KEY", "").strip()
 DEFAULT_MODEL = os.environ.get("TELEGRAM_DEFAULT_MODEL", "yuuhu-auto").strip() or "yuuhu-auto"
-MAX_HISTORY = 16
-MAX_TOOL_ITERATIONS = 14
+MAX_HISTORY = 12
+MAX_TOOL_ITERATIONS = 10
 MAX_SUBAGENT_ITERATIONS = 6
 
 SANDBOX_DIR = Path(os.environ.get("SANDBOX_DIR", "/home/node/sandbox"))
@@ -1786,6 +1786,7 @@ TOOL_STATUS_LABELS = {
     "jira_api": "📋 Mengakses Jira (atklik.atlassian.net)...",
     "confluence_api": "📄 Mengakses Confluence...",
     "gitlab_api": "🦊 Mengakses GitLab API...",
+    "nocodb_api": "🗂️ Mengakses NocoDB Asset Tracker...",
     "git_exec": "🔧 Menjalankan Git...",
     "sandbox_exec": "💻 Menjalankan command di Sandbox...",
     "web_search": "🌐 Mencari artikel & info di Google/Web...",
@@ -1990,29 +1991,37 @@ def execute_tool_call(chat_id: int, name: str, args_raw: str, status_msg_id: int
 # 9Router Agentic Loop (SQLite Soul + Failover + Zero Dead-End Synthesis)
 # ---------------------------------------------------------------------------
 
-def _load_bundled_knowledge() -> str:
-    kdir = Path(__file__).resolve().parent / "knowledge"
-    if not kdir.exists():
+def _read_knowledge_file(fname: str) -> str:
+    fpath = Path(__file__).resolve().parent / "knowledge" / fname
+    if not fpath.exists():
         return ""
-    parts: list[str] = []
-    for fname in ("yuuhu-master-knowledge.md", "rms-db-knowledge.md"):
-        fpath = kdir / fname
-        if fpath.exists():
-            try:
-                parts.append(fpath.read_text(encoding="utf-8").strip())
-            except Exception:
-                pass
-    return "\n\n---\n\n".join(parts)
+    try:
+        return fpath.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
 
 
-_BUNDLED_KNOWLEDGE_CACHE = _load_bundled_knowledge()
+_CORE_KNOWLEDGE_CACHE = _read_knowledge_file("yuuhu-master-knowledge.md")
+_DB_DDL_KNOWLEDGE_CACHE = _read_knowledge_file("rms-db-knowledge.md")
+_DB_INTENT_RE = re.compile(
+    r"\b(sql|query|select|create\s+view|ddl|table|tabel|kolom|column|schema|db|database|postgres|postgresql|"
+    r"poin|redeem|penjualan|sobi|app_rms|app_rms_pre|procedure|trigger|partisi|partition|oplolyta|at_m_)\b",
+    re.IGNORECASE,
+)
 
 
-def build_system_prompt() -> str:
+def build_system_prompt(user_text: str = "") -> str:
     soul = brain_db.get_soul_prompt(DB_PATH)
     subagents = brain_db.list_subagents(DB_PATH)
     sa_lines = "\n".join(f"  * `{a['name']}` ({a['role']}) -> [{a['tools_csv']}]" for a in subagents)
-    kb_section = f"\n\n[EMBEDDED RMS & OET MASTER KNOWLEDGE & DB DDL]\n{_BUNDLED_KNOWLEDGE_CACHE}" if _BUNDLED_KNOWLEDGE_CACHE else ""
+    kb_parts = [p for p in (_CORE_KNOWLEDGE_CACHE,) if p]
+    if _DB_DDL_KNOWLEDGE_CACHE and (not user_text or _DB_INTENT_RE.search(user_text)):
+        kb_parts.append(_DB_DDL_KNOWLEDGE_CACHE)
+    kb_section = (
+        "\n\n[EMBEDDED RMS & OET MASTER KNOWLEDGE]\n" + "\n\n---\n\n".join(kb_parts)
+        if kb_parts
+        else ""
+    )
     return (
         f"{soul}\n\n"
         "[ANTIGRAVITY PRO ENGINEERING PROTOCOL]\n"
@@ -2129,9 +2138,11 @@ def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers:
 
 
 def ask_9router(chat_id: int, user_content, history_summary: str | None = None, status_msg_id: int | None = None, enable_tools: bool = True) -> str:
+    t_req_start = time.perf_counter()
     model = brain_db.get_chat_model(chat_id, DEFAULT_MODEL, db_path=DB_PATH)
     history = brain_db.load_chat_history(chat_id, limit=MAX_HISTORY, db_path=DB_PATH)
-    sys_prompt = build_system_prompt()
+    user_text_for_intent = user_content if isinstance(user_content, str) else (history_summary or "")
+    sys_prompt = build_system_prompt(user_text_for_intent)
     messages_to_send = [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
 
     stored_user = history_summary if history_summary is not None else (user_content if isinstance(user_content, str) else "[Multimodal]")
@@ -2142,6 +2153,7 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
     seen_tool_calls: dict[str, int] = {}
     req_timeout = 120 if isinstance(user_content, list) else 65
     active_model = model
+    tool_count = 0
 
     for step in range(MAX_TOOL_ITERATIONS):
         resp, err_msg, used_model, use_tools = _chat_completion_with_failover(
@@ -2156,7 +2168,8 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
         if used_model != active_model:
             active_model = used_model
             if status_msg_id is not None:
-                edit_status_message(chat_id, status_msg_id, f"⚡ Dialihkan cepat ke `{used_model}`...", raw_plain=True)
+                elapsed = round(time.perf_counter() - t_req_start, 1)
+                edit_status_message(chat_id, status_msg_id, f"⚡ [{elapsed}s] Dialihkan cepat ke `{used_model}`...", raw_plain=True)
 
         msg_obj = (resp.get("choices") or [{}])[0].get("message", {})
         tool_calls = msg_obj.get("tool_calls") or []
@@ -2168,6 +2181,7 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                 "tool_calls": tool_calls,
             })
             for tc in tool_calls:
+                tool_count += 1
                 fn = tc.get("function", {})
                 tname = fn.get("name", "")
                 targs = fn.get("arguments", "{}")
@@ -2180,8 +2194,9 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                     )
                 else:
                     if status_msg_id is not None:
+                        elapsed = round(time.perf_counter() - t_req_start, 1)
                         label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
-                        edit_status_message(chat_id, status_msg_id, label, raw_plain=True)
+                        edit_status_message(chat_id, status_msg_id, f"⏳ [Step {step + 1} · {elapsed}s] {label}", raw_plain=True)
                     result_str = execute_tool_call(chat_id, tname, targs, status_msg_id=status_msg_id)
                 messages_to_send.append({
                     "role": "tool",
@@ -2192,7 +2207,10 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
 
         reply = (msg_obj.get("content") or "").strip() or _synthesize_without_tools(active_model, messages_to_send, headers)
         brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
-        return reply
+        elapsed_total = round(time.perf_counter() - t_req_start, 1)
+        resolved_model = resp.get("model") or active_model
+        tool_note = f" · {tool_count} tools" if tool_count else ""
+        return f"{reply}\n\n_⏱ {elapsed_total}s{tool_note} · `{resolved_model}`_"
 
     if status_msg_id is not None:
         edit_status_message(chat_id, status_msg_id, "🧠 Menyusun rangkuman akhir dari seluruh data...", raw_plain=True)
