@@ -185,6 +185,7 @@ def load_secrets() -> dict:
             pass
     # Allow Render Environment Variables to supply or override integration secrets
     env_keys = (
+        "ATLASSIAN_USER_EMAIL",
         "ATLASSIAN_EMAIL",
         "ATLASSIAN_API_TOKEN",
         "ATLASSIAN_SITE_NAME",
@@ -200,6 +201,8 @@ def load_secrets() -> dict:
         val = os.environ.get(k, "").strip()
         if val:
             data[k] = val
+    if not data.get("ATLASSIAN_USER_EMAIL") and data.get("ATLASSIAN_EMAIL"):
+        data["ATLASSIAN_USER_EMAIL"] = data["ATLASSIAN_EMAIL"]
     if not data.get("GITLAB_PERSONAL_ACCESS_TOKEN") and data.get("GITLAB_TOKEN"):
         data["GITLAB_PERSONAL_ACCESS_TOKEN"] = data["GITLAB_TOKEN"]
     if not data.get("CONFLUENCE_HOST_URL") and data.get("ATLASSIAN_BASE_URL"):
@@ -536,10 +539,10 @@ def tool_workspace_read_file(path: str, start_line: int = 1, end_line: int = 160
 
 
 def _atlassian_headers(secrets: dict) -> dict:
-    email = secrets.get("ATLASSIAN_USER_EMAIL", "").strip()
-    token = secrets.get("ATLASSIAN_API_TOKEN", "").strip()
+    email = (secrets.get("ATLASSIAN_USER_EMAIL") or secrets.get("ATLASSIAN_EMAIL") or "").strip()
+    token = (secrets.get("ATLASSIAN_API_TOKEN") or "").strip()
     if not email or not token:
-        raise ValueError("Atlassian credentials missing in agent-secrets.json")
+        raise ValueError("Atlassian credentials missing (set ATLASSIAN_EMAIL / ATLASSIAN_USER_EMAIL and ATLASSIAN_API_TOKEN)")
     b64 = base64.b64encode(f"{email}:{token}".encode("utf-8")).decode("ascii")
     return {"Authorization": f"Basic {b64}"}
 
@@ -2439,7 +2442,7 @@ def run_bench(chat_id: int) -> None:
     db_ms = round((time.perf_counter() - t_db) * 1000, 2)
 
     lines = [f"**Live System & 9Router Benchmark:**\n- `SQLite FTS5 + Graphify`: **{db_ms} ms**"]
-    for m in ("ag/gemini-4-neon-low", "worker-fast", "frontier-planner", "ag/gemini-4-hydrogen-low"):
+    for m in ("yuuhu-auto", "gemini/gemini-2.5-flash", "vengetic/nemotron-3.5-super-vl:free"):
         t0 = time.perf_counter()
         try:
             resp = http_json(
