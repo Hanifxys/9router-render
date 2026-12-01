@@ -584,6 +584,19 @@ def tool_gitlab_api(method: str, endpoint: str, body_json: str = "") -> str:
     return json.dumps(res, ensure_ascii=False)[:6500]
 
 
+def tool_nocodb_api(method: str, endpoint: str, body_json: str = "") -> str:
+    secrets = load_secrets()
+    base = secrets.get("NOCODB_BASE_URL", "https://assets.tools.atklik.xyz").rstrip("/")
+    token = secrets.get("NOCODB_API_TOKEN", "").strip()
+    if not token:
+        raise ValueError("NOCODB_API_TOKEN missing (set NOCODB_API_TOKEN in Render Environment or agent-secrets.json)")
+    ep = endpoint.strip()
+    url = f"{base}{ep}" if ep.startswith("/api/") else f"{base}/api/v2/{ep.lstrip('/')}"
+    payload = json.loads(body_json) if body_json and body_json.strip() else None
+    res = http_json(url, payload=payload, headers={"xc-token": token}, method=method.upper(), timeout=30)
+    return json.dumps(res, ensure_ascii=False)[:6500]
+
+
 def tool_git_exec(git_args: str, repo_dir: str = "") -> str:
     tokens = shlex.split(git_args or "")
     if not tokens:
@@ -1613,6 +1626,22 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "nocodb_api",
+            "description": "Call NocoDB REST API v2 (assets.tools.atklik.xyz — AESC Asset Tracker). E.g. GET 'tables/mulfnjp6iq4edh0/records?limit=50&where=(Name,like,%nomadworkertbspapp24%)' for Virtual Machines, 'tables/mrydfgtpzv0ix4o/records' for Projects, or 'meta/bases'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "DELETE"]},
+                    "endpoint": {"type": "string"},
+                    "body_json": {"type": "string"},
+                },
+                "required": ["method", "endpoint"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "git_exec",
             "description": "Run git commands inside sandbox or workspace with GitLab PAT configured.",
             "parameters": {
@@ -1927,6 +1956,8 @@ def execute_tool_call(chat_id: int, name: str, args_raw: str, status_msg_id: int
             return tool_confluence_api(args.get("method", "GET"), args.get("endpoint", ""), args.get("body_json", ""))
         if name == "gitlab_api":
             return tool_gitlab_api(args.get("method", "GET"), args.get("endpoint", ""), args.get("body_json", ""))
+        if name == "nocodb_api":
+            return tool_nocodb_api(args.get("method", "GET"), args.get("endpoint", ""), args.get("body_json", ""))
         if name == "git_exec":
             return tool_git_exec(args.get("git_args", ""), args.get("repo_dir", ""))
         if name == "sandbox_exec":

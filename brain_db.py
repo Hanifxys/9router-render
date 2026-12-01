@@ -784,7 +784,7 @@ DEFAULT_SUBAGENTS = [
         "name": "sre-nomad",
         "role": "Nomad, Consul, Redis, Sangfor & Runbook Specialist",
         "model": "yuuhu-auto",
-        "tools_csv": "ops_search,graphify_tool,render_diagram,skill_tool",
+        "tools_csv": "ops_search,graphify_tool,render_diagram,skill_tool,nocodb_api",
         "system_prompt": (
             "Kamu adalah sub-agent `sre-nomad`, senior SRE infrastruktur OET & RMS Telkomsel: Nomad HCL jobs, Consul Connect, Redis/Sentinel pasca-migrasi Sangfor, "
             "F5 LB/WAF, runbook insiden, dan topologi Graphify. Berikan analisis root cause presisi, command verifikasi siap copy-paste, dan langkah mitigasi aman."
