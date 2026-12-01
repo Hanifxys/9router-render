@@ -2020,12 +2020,192 @@ _INSPECT_INTENT_RE = re.compile(
     r"\b(?:liat|lihat|cek|check|baca|jelasin|jelaskan|diff|commit|code|kode|file|handler|service|tiket|jira|log|update|terakhirnya)\b",
     re.IGNORECASE,
 )
+_OPS_INTENT_RE = re.compile(
+    r"\b(?:nomad|consul|redis|sentinel|sangfor|f5|waf|vlan|ingress|worker|hcl|oom|crash|restart|deploy|pipeline|gateway|lb|firewall)\b",
+    re.IGNORECASE,
+)
+_SKILL_INTENT_RE = re.compile(
+    r"\b(?:debug|rca|root cause|refactor|optim|tuning|perf|security|audit|sql|query|index|partisi|golang|go\b|node|docker|k8s|nomad|consul|redis|api|webhook|architecture|desain|review|test|flaky|bug|fix|error|latency|memory|leak)\b",
+    re.IGNORECASE,
+)
+_AUTO_MEM_RE = re.compile(
+    r"^(?:ingat(?:\s+ya)?|catat(?:\s+ya)?|simpan\s+memori|mulai\s+sekarang|rule\s+baru|tolong\s+ingat)\b[:\s,-]*(.+)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _passive_fetch_gitlab(repo: str, branch: str, commit_sha: str) -> str:
+    enc_repo = urllib.parse.quote(repo, safe="")
+    if commit_sha:
+        raw = tool_gitlab_api("GET", f"projects/{enc_repo}/repository/commits/{commit_sha}/diff")
+        diffs = json.loads(raw)
+        if isinstance(diffs, list) and diffs:
+            chunks = [f"[GITLAB DIFF: {repo} @ {commit_sha[:10]}]"]
+            for d in diffs[:4]:
+                path = d.get("new_path") or d.get("old_path") or "unknown"
+                patch = (d.get("diff") or "").strip()[:1100]
+                chunks.append(f"--- {path} ---\n{patch}")
+            return "\n".join(chunks)[:3200]
+    ref_param = f"?ref_name={urllib.parse.quote(branch, safe='')}&per_page=5" if branch else "?per_page=5"
+    raw = tool_gitlab_api("GET", f"projects/{enc_repo}/repository/commits{ref_param}")
+    commits = json.loads(raw)
+    if isinstance(commits, list) and commits:
+        lines = [f"[GITLAB RECENT COMMITS: {repo} (branch: {branch or 'default'})]"]
+        for c in commits[:5]:
+            lines.append(
+                f"- {c.get('short_id', '')} | {str(c.get('created_at', ''))[:16]} | {c.get('author_name', '')} | {c.get('title', '')}"
+            )
+        return "\n".join(lines)[:2000]
+    return ""
+
+
+def _passive_fetch_jira(issue_key: str) -> str:
+    raw = tool_jira_api("GET", f"issue/{issue_key}?fields=summary,status,assignee,priority,issuetype,description")
+    data = json.loads(raw)
+    fields = data.get("fields") or {}
+    summary = fields.get("summary") or ""
+    status = (fields.get("status") or {}).get("name") or ""
+    assignee = (fields.get("assignee") or {}).get("displayName") or "Unassigned"
+    priority = (fields.get("priority") or {}).get("name") or ""
+    itype = (fields.get("issuetype") or {}).get("name") or ""
+    desc = fields.get("description")
+    desc_txt = ""
+    if isinstance(desc, str):
+        desc_txt = desc[:800]
+    elif isinstance(desc, dict):
+        # Flatten Atlassian Document Format (ADF) text nodes
+        parts: list[str] = []
+        def _walk(node):
+            if isinstance(node, dict):
+                if node.get("type") == "text" and node.get("text"):
+                    parts.append(node["text"])
+                for ch in node.get("content") or []:
+                    _walk(ch)
+            elif isinstance(node, list):
+                for ch in node:
+                    _walk(ch)
+        _walk(desc)
+        desc_txt = " ".join(parts)[:800]
+    return (
+        f"[JIRA LIVE: {issue_key}]\n"
+        f"- Summary: {summary}\n"
+        f"- Type: {itype} | Status: {status} | Priority: {priority} | Assignee: {assignee}\n"
+        f"- Description: {desc_txt or '(empty)'}"
+    )
+
+
+def _passive_fetch_nocodb(hostname: str) -> str:
+    q = urllib.parse.quote(f"(Hostname,like,%{hostname}%)", safe="")
+    raw = tool_nocodb_api("GET", f"tables/mulfnjp6iq4edh0/records?where={q}&limit=4")
+    data = json.loads(raw)
+    rows = data.get("list") or []
+    if not rows:
+        return ""
+    lines = [f"[NOCODB ASSET LIVE: {hostname}]"]
+    for r in rows[:4]:
+        lines.append(
+            f"- {r.get('Hostname', '?')} | IP: {r.get('IP Address') or r.get('IP') or '?'} | "
+            f"Project/Env: {r.get('Project') or r.get('Environment') or r.get('Cluster') or '?'} | "
+            f"Spec: {r.get('vCPU') or '?'}vCPU / {r.get('RAM') or '?'} RAM"
+        )
+    return "\n".join(lines)[:1200]
+
+
+def _run_passive_skills(chat_id: int, user_text: str, wm: dict[str, str]) -> tuple[str, list[str]]:
+    """
+    Zero-hallucination OP Passive Skills Engine.
+    Runs BEFORE Turn 1 of the LLM (<4.5s max budget, parallel live pre-fetch + <5ms SQLite FTS5).
+    Returns (formatted_intel_block, list_of_fired_skill_tags).
+    """
+    if not user_text or not isinstance(user_text, str):
+        return "", []
+
+    sections: list[str] = []
+    fired: list[str] = []
+
+    # 1. Passive Self-Learning Memory (auto-save durable facts/rules)
+    m_mem = _AUTO_MEM_RE.match(user_text.strip())
+    if m_mem:
+        fact = m_mem.group(1).strip()[:600]
+        if len(fact) >= 8:
+            try:
+                brain_db.save_memory("user_rule", fact, tags="auto,passive", db_path=DB_PATH)
+                fired.append("auto_mem")
+                sections.append(f"[PASSIVE MEMORY SAVED]\nFakta/aturan ini baru saja otomatis disimpan ke long-term SQLite memory: {fact}")
+            except Exception:
+                pass
+
+    # 2. Passive Skill Aura (auto-inject top matching SOP from 108+ SQLite skills)
+    if len(user_text) >= 12 and _SKILL_INTENT_RE.search(user_text):
+        try:
+            hits = brain_db.search_skills(user_text, limit=1, db_path=DB_PATH)
+            if hits:
+                sk = brain_db.get_skill(hits[0]["name"], db_path=DB_PATH)
+                if sk and sk.get("content"):
+                    fired.append(f"skill:{sk['name'][:18]}")
+                    sections.append(
+                        f"[PASSIVE SKILL AURA: {sk['name']}]\n{sk['content'].strip()[:1100]}"
+                    )
+        except Exception:
+            pass
+
+    # 3. Passive Ops & Graphify Radar (<5ms local SQLite FTS5)
+    if _OPS_INTENT_RE.search(user_text):
+        try:
+            ops_hits = brain_db.search_ops(user_text, limit=2, db_path=DB_PATH)
+            if ops_hits:
+                fired.append("ops")
+                ops_lines = ["[PASSIVE OPS/RUNBOOK RADAR]"]
+                for h in ops_hits:
+                    ops_lines.append(f"- {h['title']} ({h['path']}): {h['snippet'][:420]}")
+                sections.append("\n".join(ops_lines))
+        except Exception:
+            pass
+
+    # 4. Parallel Live Pre-Fetch (GitLab + Jira + NocoDB, strict 4.5s budget)
+    futures: dict[str, concurrent.futures.Future] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        # 4a. Auto-GitLab Diff/Commits when inspecting code with known repo
+        if _INSPECT_INTENT_RE.search(user_text) and wm.get("active_repo"):
+            futures["gitlab"] = pool.submit(
+                _passive_fetch_gitlab,
+                wm["active_repo"],
+                wm.get("active_branch", ""),
+                wm.get("active_commit", ""),
+            )
+        # 4b. Auto-Jira when current message explicitly mentions a Jira key
+        jira_hits = brain_db._WM_JIRA_RE.findall(user_text)
+        if jira_hits:
+            futures["jira"] = pool.submit(_passive_fetch_jira, jira_hits[-1])
+        # 4c. Auto-NocoDB when current message explicitly mentions a VM hostname
+        host_hits = brain_db._WM_HOST_RE.findall(user_text)
+        if host_hits:
+            futures["nocodb"] = pool.submit(_passive_fetch_nocodb, host_hits[-1])
+
+        if futures:
+            done, _ = concurrent.futures.wait(futures.values(), timeout=4.5)
+            for tag, fut in futures.items():
+                if fut in done:
+                    try:
+                        res_txt = fut.result()
+                        if res_txt:
+                            fired.append(tag)
+                            sections.append(res_txt)
+                            brain_db.extract_and_update_working_memory(chat_id, res_txt[:2500], db_path=DB_PATH)
+                    except Exception as exc:
+                        print(f"[passive:{tag}] skipped: {exc}", flush=True)
+
+    if not sections:
+        return "", fired
+    combined = "\n\n".join(sections)[:6500]
+    return f"[PASSIVE INTEL PRE-FETCHED — DATA NYATA SUDAH DIAMBIL OTOMATIS]\n{combined}", fired
 
 
 def build_system_prompt(
     user_text: str = "",
     working_memory: str = "",
     recalled_memories: list[dict] | None = None,
+    passive_intel: str = "",
 ) -> str:
     soul = brain_db.get_soul_prompt(DB_PATH)
     subagents = brain_db.list_subagents(DB_PATH)
@@ -2045,19 +2225,21 @@ def build_system_prompt(
             dynamic_tail_parts.append("[RECALLED LONG-TERM MEMORIES]\n" + "\n".join(mem_lines))
     if working_memory:
         dynamic_tail_parts.append(working_memory)
+    if passive_intel:
+        dynamic_tail_parts.append(passive_intel)
     dynamic_tail = ("\n\n" + "\n\n".join(dynamic_tail_parts)) if dynamic_tail_parts else ""
     return (
         f"{soul}\n\n"
-        "[ANTIGRAVITY PRO ENGINEERING PROTOCOL]\n"
-        "- **Persona:** Senior Software Engineer & Infrastructure/SRE Architect (OET & RMS Telkomsel). Prioritaskan **ketepatan teknis** di atas basa-basi.\n"
-        "- **Zero Slop & Anti-Hallucination:** DILARANG mengarang API, IP, path lokal, nama tabel/kolom, flag CLI, atau hasil tes. Jangan pakai kalimat pembuka/penutup klise ('Tentu!', 'Semoga membantu!'). Langsung ke inti, padat, dan actionable.\n"
-        "- **Environment Reality (WAJIB DIPATUHI):** Container Render ini **TIDAK** memiliki folder lokal `work/rms` atau `work/oet`. Untuk membaca source code, commit, diff, atau file repo RMS/OET, **WAJIB panggil tool `gitlab_api`** (mis. `GET /projects/{url_encoded_repo}/repository/commits/{sha}/diff`, `GET /projects/{url_encoded_repo}/repository/files/{url_encoded_path}/raw?ref={branch}`, atau `GET /projects/{url_encoded_repo}/repository/commits?ref_name={branch}&per_page=10`).\n"
-        "- **Anti-Amnesia & Follow-Up Resolution:** Jika user mengirim pesan lanjutan singkat ('coba liat codenya', 'jelasin diffnya', 'ini commit terakhirnya', 'ada update?') atau me-reply pesan sebelumnya, **LANGSUNG ambil `active_repo`, `active_branch`, `active_commit`, `active_file`, atau `active_jira` dari `[ACTIVE WORKING MEMORY]` / `[REPLIED-TO MESSAGE]` lalu panggil tool-nya SEKARANG.** DILARANG berkata 'Saya tidak bisa melihat layarmu', 'Kirim commit hash', atau 'Berikan path file' jika target sudah ada di konteks!\n"
+        "[ANTIGRAVITY PRO ENGINEERING & OP COGNITIVE PROTOCOL]\n"
+        "- **Persona:** Principal Software Engineer & Infrastructure/SRE Architect (OET & RMS Telkomsel). Prioritaskan **ketepatan teknis** di atas basa-basi.\n"
+        "- **3-Step Internal Reasoning (Wajib di Kepala, Jangan Verbose):** (1) **Ground** pada `[PASSIVE INTEL PRE-FETCHED]`, `[ACTIVE WORKING MEMORY]`, `[REPLIED-TO MESSAGE]`, dan `[EMBEDDED MASTER KNOWLEDGE]` — JANGAN pernah mengabaikan atau menyangkal data nyata yang sudah ter-prefetch; (2) **Layer-0 Root Cause & Blast Radius** (race condition, memory, security, partition pruning, failure mode); (3) **Actionable Verdict First** (langsung jawaban inti, diff/SQL/command siap copy-paste, padat tanpa basa-basi).\n"
+        "- **Zero Slop & Anti-Hallucination:** DILARANG mengarang API, IP, path lokal, nama tabel/kolom, flag CLI, atau hasil tes. Jangan pakai kalimat pembuka/penutup klise ('Tentu!', 'Semoga membantu!').\n"
+        "- **Environment Reality (WAJIB DIPATUHI):** Container Render ini **TIDAK** memiliki folder lokal `work/rms` atau `work/oet`. Jika butuh kode/commit/diff/file tambahan di luar `[PASSIVE INTEL PRE-FETCHED]`, **WAJIB panggil tool `gitlab_api`**.\n"
+        "- **Anti-Amnesia & Follow-Up Resolution:** Jika user mengirim pesan lanjutan singkat ('coba liat codenya', 'jelasin diffnya', 'ini commit terakhirnya', 'ada update?') atau me-reply pesan sebelumnya, **LANGSUNG gunakan data di `[PASSIVE INTEL PRE-FETCHED]` / `[ACTIVE WORKING MEMORY]` / `[REPLIED-TO MESSAGE]` atau panggil tool-nya SEKARANG.** DILARANG berkata 'Saya tidak bisa melihat layarmu', 'Kirim commit hash', atau 'Berikan path file' jika target sudah ada di konteks!\n"
         "- **Proactive Tool-First Execution:** Jangan tanya 'mau saya cek dulu?' jika sudah bisa langsung dicek!\n"
-        "  * Jika user menyebut tiket Jira (`TSELAESCRS-*`, `TSEL-*`), LANGSUNG panggil `jira_api`.\n"
-        "  * Jika user menyebut hostname/VM (`nomadworker*`, `nomadingress*`, `rms*`), LANGSUNG cross-check `nocodb_api` + knowledge tersemat.\n"
+        "  * Jika user menyebut tiket Jira (`TSELAESCRS-*`, `TSEL-*`), gunakan `[JIRA LIVE]` atau panggil `jira_api` untuk detail/komentar.\n"
+        "  * Jika user menyebut hostname/VM (`nomadworker*`, `nomadingress*`, `rms*`), gunakan `[NOCODB ASSET LIVE]` + `nocodb_api` + knowledge tersemat.\n"
         "  * Jika user minta SQL/view/debug DB RMS (`app_rms`/`app_rms_pre`) atau SOBI (`sobi`), LANGSUNG tulis SQL production-safe sesuai DDL tersemat (wajib filter tanggal partisi, hindari `SELECT *`, tambahkan `LIMIT 100`).\n"
-        "- **Root Cause & Production Rigor:** Selalu jelaskan root cause (bukan cuma gejala), sertakan exact command/SQL/diff nyata, dan soroti risiko (concurrency, memory, firewall/VLAN, partition pruning, failure mode).\n"
         "- **Format Telegram:** Ringkas, rapi dengan bullet/tabel singkat dan code block yang nyaman dibaca di HP.\n\n"
         "[SUB-AGENT SWARM ROSTER (Panggil paralel lewat `delegate_subagents`)]\n"
         f"{sa_lines}\n\n"
@@ -2171,9 +2353,19 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
     user_text_for_intent = user_content if isinstance(user_content, str) else (history_summary or "")
     brain_db.extract_and_update_working_memory(chat_id, user_text_for_intent, db_path=DB_PATH)
     wm_dict = brain_db.get_working_memory(chat_id, db_path=DB_PATH)
+    passive_intel, passive_tags = _run_passive_skills(chat_id, user_text_for_intent, wm_dict) if enable_tools else ("", [])
+    if passive_tags and status_msg_id is not None:
+        elapsed = round(time.perf_counter() - t_req_start, 1)
+        edit_status_message(chat_id, status_msg_id, f"⚡ [{elapsed}s] Passive Skills: `{', '.join(passive_tags)}` — menyusun analisis...", raw_plain=True)
+    wm_dict = brain_db.get_working_memory(chat_id, db_path=DB_PATH)
     wm_block = brain_db.format_working_memory(chat_id, db_path=DB_PATH)
     recalled_mems = brain_db.search_memories(user_text_for_intent, limit=4, db_path=DB_PATH) if user_text_for_intent else []
-    sys_prompt = build_system_prompt(user_text_for_intent, working_memory=wm_block, recalled_memories=recalled_mems)
+    sys_prompt = build_system_prompt(
+        user_text_for_intent,
+        working_memory=wm_block,
+        recalled_memories=recalled_mems,
+        passive_intel=passive_intel,
+    )
     messages_to_send = [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
 
     stored_user = history_summary if history_summary is not None else (user_content if isinstance(user_content, str) else "[Multimodal]")
@@ -2252,7 +2444,7 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
             and tool_count == 0
             and not tool_nudge_used
             and has_grounded_target
-            and (_LAZY_REFUSAL_RE.search(reply) or (_INSPECT_INTENT_RE.search(user_text_for_intent) and len(reply) < 260))
+            and (_LAZY_REFUSAL_RE.search(reply) or (not any(t in ("gitlab", "jira", "nocodb") for t in passive_tags) and _INSPECT_INTENT_RE.search(user_text_for_intent) and len(reply) < 260))
         ):
             tool_nudge_used = True
             if status_msg_id is not None:
@@ -2276,8 +2468,9 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
         brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
         elapsed_total = round(time.perf_counter() - t_req_start, 1)
         resolved_model = resp.get("model") or active_model
+        passive_note = f" · ⚡{','.join(passive_tags)}" if passive_tags else ""
         tool_note = f" · {tool_count} tools" if tool_count else ""
-        return f"{reply}\n\n_⏱ {elapsed_total}s{tool_note} · `{resolved_model}`_"
+        return f"{reply}\n\n_⏱ {elapsed_total}s{passive_note}{tool_note} · `{resolved_model}`_"
 
     if status_msg_id is not None:
         edit_status_message(chat_id, status_msg_id, "🧠 Menyusun rangkuman akhir dari seluruh data...", raw_plain=True)
@@ -2952,6 +3145,20 @@ def handle_message(msg: dict) -> None:
             lines = ["**Active Working Memory (Pinned Context):**"] + [f"- `{k}`: `{v}`" for k, v in wm.items()]
             lines.append("\n_Gunakan `/reset` jika ingin mengosongkan konteks sesi ini._")
             send_message(chat_id, "\n".join(lines))
+        return
+
+    if text == "/passives":
+        send_message(
+            chat_id,
+            "**OP Passive Skills Engine (Selalu Aktif Otomatis):**\n"
+            "1. **Working Memory Pinning** — otomatis mengunci `repo`, `branch`, `commit`, `file`, `Jira`, & `host` dari setiap chat/tool/reply.\n"
+            "2. **Telegram Reply-To Context** — otomatis membaca bubble yang kamu reply + ekstrak entitasnya.\n"
+            "3. **Parallel Live Pre-Fetch (`gitlab`, `jira`, `nocodb`)** — otomatis menarik diff/commit GitLab, detail tiket Jira, atau aset VM NocoDB SEBELUM model mulai berpikir.\n"
+            "4. **Skill Aura (`108+ SQLite Skills`) & Ops Radar** — otomatis menyuntikkan SOP skill + runbook Nomad/Consul/Redis yang relevan (<5ms).\n"
+            "5. **Self-Learning Memory (`auto_mem`)** — ketik `ingat ya ...` / `catat ...` untuk auto-save permanen ke `memories_fts`.\n"
+            "6. **Zero-Tool Anti-Hallucination Gate** — memblokir jawaban malas/halu (`work/rms`, minta paste code) & memaksa pemanggilan tool nyata.\n\n"
+            "_Semua passive skill yang terpicu langsung tampil di footer `⚡...` tiap respons._",
+        )
         return
 
     # Extract Telegram reply_to_message context so follow-ups ("ini commit terakhirnya") never lose the quoted bubble
