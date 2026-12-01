@@ -51,7 +51,7 @@ ALLOWED_IDS = {x.strip() for x in ALLOWED_IDS_RAW.split(",") if x.strip()}
 ROUTER_PORT = os.environ.get("PORT", "10000")
 ROUTER_BASE = f"http://127.0.0.1:{ROUTER_PORT}/v1"
 ROUTER_API_KEY = os.environ.get("ROUTER_API_KEY", "").strip()
-DEFAULT_MODEL = os.environ.get("TELEGRAM_DEFAULT_MODEL", "ag/gemini-4-neon-low").strip() or "ag/gemini-4-neon-low"
+DEFAULT_MODEL = os.environ.get("TELEGRAM_DEFAULT_MODEL", "yuuhu-auto").strip() or "yuuhu-auto"
 MAX_HISTORY = 16
 MAX_TOOL_ITERATIONS = 14
 MAX_SUBAGENT_ITERATIONS = 6
@@ -84,11 +84,11 @@ BOT_START_TS = time.time()
 SANDBOX_SEM = threading.Semaphore(2)
 FFMPEG_SEM = threading.Semaphore(2)
 FAILOVER_MODELS = (
+    "yuuhu-auto",
+    "gemini/gemini-2.5-flash",
+    "vengetic/nemotron-3.5-super-vl:free",
     "oc/deepseek-v4.1-flash-free",
     "oc/mimo-v2.6-flash-free",
-    "oc/big-pickle",
-    "worker-fast",
-    "ag/gemini-4-hydrogen-low",
 )
 
 _PROVIDER_FAILOVER_MARKERS = (
@@ -175,12 +175,36 @@ def _get_container_health() -> dict:
 
 
 def load_secrets() -> dict:
+    data: dict = {}
     if SECRETS_FILE.exists():
         try:
-            return json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
+            loaded = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data.update(loaded)
         except Exception:
             pass
-    return {}
+    # Allow Render Environment Variables to supply or override integration secrets
+    env_keys = (
+        "ATLASSIAN_EMAIL",
+        "ATLASSIAN_API_TOKEN",
+        "ATLASSIAN_SITE_NAME",
+        "ATLASSIAN_BASE_URL",
+        "CONFLUENCE_HOST_URL",
+        "GITLAB_PERSONAL_ACCESS_TOKEN",
+        "GITLAB_TOKEN",
+        "GITLAB_API_URL",
+        "NOCODB_BASE_URL",
+        "NOCODB_API_TOKEN",
+    )
+    for k in env_keys:
+        val = os.environ.get(k, "").strip()
+        if val:
+            data[k] = val
+    if not data.get("GITLAB_PERSONAL_ACCESS_TOKEN") and data.get("GITLAB_TOKEN"):
+        data["GITLAB_PERSONAL_ACCESS_TOKEN"] = data["GITLAB_TOKEN"]
+    if not data.get("CONFLUENCE_HOST_URL") and data.get("ATLASSIAN_BASE_URL"):
+        data["CONFLUENCE_HOST_URL"] = data["ATLASSIAN_BASE_URL"]
+    return data
 
 
 def http_json(url: str, payload: dict | None = None, headers: dict | None = None, method: str | None = None, timeout: int = 60) -> dict:
@@ -1931,10 +1955,29 @@ def execute_tool_call(chat_id: int, name: str, args_raw: str, status_msg_id: int
 # 9Router Agentic Loop (SQLite Soul + Failover + Zero Dead-End Synthesis)
 # ---------------------------------------------------------------------------
 
+def _load_bundled_knowledge() -> str:
+    kdir = Path(__file__).resolve().parent / "knowledge"
+    if not kdir.exists():
+        return ""
+    parts: list[str] = []
+    for fname in ("yuuhu-master-knowledge.md", "rms-db-knowledge.md"):
+        fpath = kdir / fname
+        if fpath.exists():
+            try:
+                parts.append(fpath.read_text(encoding="utf-8").strip())
+            except Exception:
+                pass
+    return "\n\n---\n\n".join(parts)
+
+
+_BUNDLED_KNOWLEDGE_CACHE = _load_bundled_knowledge()
+
+
 def build_system_prompt() -> str:
     soul = brain_db.get_soul_prompt(DB_PATH)
     subagents = brain_db.list_subagents(DB_PATH)
     sa_lines = "\n".join(f"  * `{a['name']}` ({a['role']}) -> [{a['tools_csv']}]" for a in subagents)
+    kb_section = f"\n\n[EMBEDDED RMS & OET MASTER KNOWLEDGE & DB DDL]\n{_BUNDLED_KNOWLEDGE_CACHE}" if _BUNDLED_KNOWLEDGE_CACHE else ""
     return (
         f"{soul}\n\n"
         "[SUB-AGENT SWARM ROSTER (Panggil paralel lewat `delegate_subagents`)]\n"
@@ -1946,7 +1989,9 @@ def build_system_prompt() -> str:
         "- **Komputasi / Automasi Sandbox:** Gunakan `sandbox_exec` (atau delegasikan ke `sandbox-coder`) untuk skrip Python/Node/Bash atau pengujian kode.\n"
         "- **Sub-Agent Custom:** Jika user meminta dibuatkan sub-agent spesialis baru, gunakan `manage_subagents(action='upsert', ...)`.\n"
         "- **DILARANG KERAS** memanggil `sandbox_exec` berulang kali untuk scraping web/tweet/video `.mp4` — gunakan tools riset/sub-agent di atas!\n"
-        "- **Internal OET/RMS & DevOps:** Gunakan `ops_search`, `graphify_tool`, `render_diagram`, `skill_tool`, `soul_memory_tool`, `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec` (atau delegasikan ke `sre-nomad`, `code-explorer`, `pm-atlassian`)."
+        "- **Internal OET/RMS & DevOps:** Gunakan `ops_search`, `graphify_tool`, `render_diagram`, `skill_tool`, `soul_memory_tool`, `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec` (atau delegasikan ke `sre-nomad`, `code-explorer`, `pm-atlassian`).\n"
+        "- **STRICT RMS vs SIRO RULE:** Saat user bertanya tentang repo/service **RMS** atau **OET**, JANGAN PERNAH mengembalikan repo `kl-siro/*` (SIRO adalah project berbeda). Untuk pertanyaan SQL / DDL / view / stored procedure RMS (`app_rms_pre` / `app_rms`) atau SOBI (`sobi`), langsung gunakan schema & kolom presisi dari `[EMBEDDED RMS & OET MASTER KNOWLEDGE & DB DDL]` di bawah ini."
+        f"{kb_section}"
     )
 
 

@@ -44,6 +44,7 @@ RUN npm install -g 9router --no-audit --no-fund && npm cache clean --force
 
 WORKDIR /app
 COPY --chown=node:node brain_db.py sync_state.py telegram_bot.py entrypoint.sh /app/
+COPY --chown=node:node knowledge/ /app/knowledge/
 RUN sed -i 's/\r$//' /app/entrypoint.sh /app/brain_db.py /app/sync_state.py /app/telegram_bot.py && \
     chmod +x /app/entrypoint.sh && \
     mkdir -p /home/node/.9router /home/node/.tailscale /home/node/workspace /home/node/agent_bundle /home/node/sandbox && \
