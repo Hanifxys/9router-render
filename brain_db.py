@@ -844,16 +844,19 @@ def seed_default_subagents(conn: sqlite3.Connection) -> None:
             (sa["name"], sa["role"], sa["model"], sa["tools_csv"], sa["system_prompt"], now),
         )
     # Heal any previously synced subagents & chat sessions still pointing to removed Antigravity (`ag/*`) or `worker-fast`
-    conn.execute(
-        "UPDATE subagents SET model = 'yuuhu-auto', updated_at = ? "
-        "WHERE model LIKE 'ag/%' OR model = 'worker-fast' OR model = ''",
-        (now,),
-    )
-    conn.execute(
-        "UPDATE chat_models SET model = 'yuuhu-auto', updated_at = ? "
-        "WHERE model LIKE 'ag/%' OR model IN ('worker-fast', 'frontier-planner', '')",
-        (now,),
-    )
+    try:
+        conn.execute(
+            "UPDATE subagents SET model = 'yuuhu-auto', updated_at = ? "
+            "WHERE model LIKE 'ag/%' OR model = 'worker-fast' OR model = ''",
+            (now,),
+        )
+        conn.execute(
+            "UPDATE chat_sessions SET model = 'yuuhu-auto', updated_at = ? "
+            "WHERE model LIKE 'ag/%' OR model IN ('worker-fast', 'frontier-planner', '')",
+            (now,),
+        )
+    except sqlite3.OperationalError:
+        pass
 
 
 def upsert_subagent(name: str, role: str, model: str, tools_csv: str, system_prompt: str, db_path: Path = DB_PATH) -> None:
