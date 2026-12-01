@@ -83,7 +83,27 @@ keepalive_state = {"ok": 0, "err": 0, "last_code": 0, "last_ms": 0, "last_time":
 BOT_START_TS = time.time()
 SANDBOX_SEM = threading.Semaphore(2)
 FFMPEG_SEM = threading.Semaphore(2)
-FAILOVER_MODELS = ("worker-fast", "ag/gemini-4-hydrogen-low")
+FAILOVER_MODELS = (
+    "worker-fast",
+    "oc/qwen3.6-plus-free",
+    "oc/deepseek-v4-flash-free",
+    "oc/minimax-m3-free",
+    "ag/gemini-4-hydrogen-low",
+)
+
+_PROVIDER_FAILOVER_MARKERS = (
+    "failed_precondition",
+    "location is not supported",
+    "not supported for the api use",
+    "region",
+    "quota",
+    "rate limit",
+    "billing",
+    "unauthorized",
+    "forbidden",
+    "model not found",
+    "does not exist",
+)
 
 _CACHE_TTL_SECONDS = 120.0
 _CACHE_MAX_ITEMS = 64
@@ -1937,36 +1957,43 @@ def _chat_completion_with_failover(
     tools: list[dict] | None = None,
     timeout: int = 65,
 ) -> tuple[dict | None, str, str, bool]:
-    """Call /chat/completions with automatic failover on timeout or 429/502/503/504."""
+    """Call /chat/completions with automatic cross-provider failover on geo-block, timeout, or 4xx/5xx."""
     candidates = [model] + [m for m in FAILOVER_MODELS if m != model]
-    tools_enabled = bool(tools)
     last_err = ""
 
     for cand in candidates:
+        cand_tools = bool(tools)
         for _ in range(2):
             payload: dict = {"model": cand, "messages": messages, "stream": False}
-            if tools_enabled and tools:
+            if cand_tools and tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
             try:
                 resp = http_json(f"{ROUTER_BASE}/chat/completions", payload=payload, headers=headers, timeout=timeout)
-                return resp, "", cand, tools_enabled
+                return resp, "", cand, cand_tools
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", errors="replace")
-                if tools_enabled and e.code in (400, 422):
-                    tools_enabled = False
-                    continue
-                if e.code in (408, 429, 500, 502, 503, 504):
+                body_low = body.lower()
+                is_provider_err = (
+                    e.code in (401, 403, 404, 408, 429, 500, 502, 503, 504)
+                    or any(m in body_low for m in _PROVIDER_FAILOVER_MARKERS)
+                )
+                if is_provider_err:
                     last_err = f"HTTP {e.code} ({cand}): {body[:220]}"
                     print(f"[failover] {last_err}", flush=True)
                     break
-                return None, f"9Router HTTP {e.code} ({cand}): {body[:400]}", cand, tools_enabled
+                if cand_tools and e.code in (400, 422):
+                    cand_tools = False
+                    continue
+                last_err = f"HTTP {e.code} ({cand}): {body[:220]}"
+                print(f"[failover] {last_err}", flush=True)
+                break
             except Exception as exc:
                 last_err = f"{cand}: {exc}"
                 print(f"[failover] {last_err}", flush=True)
                 break
 
-    return None, f"9Router failover exhausted ({last_err[:320]})", model, tools_enabled
+    return None, f"9Router failover exhausted ({last_err[:320]})", model, bool(tools)
 
 
 def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers: dict, system_prompt: str | None = None) -> str:
