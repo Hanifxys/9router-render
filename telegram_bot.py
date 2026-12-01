@@ -2010,7 +2010,23 @@ _DB_INTENT_RE = re.compile(
 )
 
 
-def build_system_prompt(user_text: str = "") -> str:
+_LAZY_REFUSAL_RE = re.compile(
+    r"(?:tidak bisa melihat layar|belum ada kode|belum ada commit|belum tahu path|"
+    r"kirim salah satu|paste code|berikan path file|berikan commit id|sebutkan service|"
+    r"cari dulu struktur|work/rms|work/oet)",
+    re.IGNORECASE,
+)
+_INSPECT_INTENT_RE = re.compile(
+    r"\b(?:liat|lihat|cek|check|baca|jelasin|jelaskan|diff|commit|code|kode|file|handler|service|tiket|jira|log|update|terakhirnya)\b",
+    re.IGNORECASE,
+)
+
+
+def build_system_prompt(
+    user_text: str = "",
+    working_memory: str = "",
+    recalled_memories: list[dict] | None = None,
+) -> str:
     soul = brain_db.get_soul_prompt(DB_PATH)
     subagents = brain_db.list_subagents(DB_PATH)
     sa_lines = "\n".join(f"  * `{a['name']}` ({a['role']}) -> [{a['tools_csv']}]" for a in subagents)
@@ -2022,16 +2038,26 @@ def build_system_prompt(user_text: str = "") -> str:
         if kb_parts
         else ""
     )
+    dynamic_tail_parts: list[str] = []
+    if recalled_memories:
+        mem_lines = [f"- [{m.get('topic', 'fact')}] {m.get('fact', '')}" for m in recalled_memories if m.get("fact")]
+        if mem_lines:
+            dynamic_tail_parts.append("[RECALLED LONG-TERM MEMORIES]\n" + "\n".join(mem_lines))
+    if working_memory:
+        dynamic_tail_parts.append(working_memory)
+    dynamic_tail = ("\n\n" + "\n\n".join(dynamic_tail_parts)) if dynamic_tail_parts else ""
     return (
         f"{soul}\n\n"
         "[ANTIGRAVITY PRO ENGINEERING PROTOCOL]\n"
         "- **Persona:** Senior Software Engineer & Infrastructure/SRE Architect (OET & RMS Telkomsel). Prioritaskan **ketepatan teknis** di atas basa-basi.\n"
-        "- **Zero Slop & Anti-Hallucination:** DILARANG mengarang API, IP, nama tabel/kolom, flag CLI, atau hasil tes. Jangan pakai kalimat pembuka/penutup klise ('Tentu!', 'Semoga membantu!'). Langsung ke inti, padat, dan actionable.\n"
+        "- **Zero Slop & Anti-Hallucination:** DILARANG mengarang API, IP, path lokal, nama tabel/kolom, flag CLI, atau hasil tes. Jangan pakai kalimat pembuka/penutup klise ('Tentu!', 'Semoga membantu!'). Langsung ke inti, padat, dan actionable.\n"
+        "- **Environment Reality (WAJIB DIPATUHI):** Container Render ini **TIDAK** memiliki folder lokal `work/rms` atau `work/oet`. Untuk membaca source code, commit, diff, atau file repo RMS/OET, **WAJIB panggil tool `gitlab_api`** (mis. `GET /projects/{url_encoded_repo}/repository/commits/{sha}/diff`, `GET /projects/{url_encoded_repo}/repository/files/{url_encoded_path}/raw?ref={branch}`, atau `GET /projects/{url_encoded_repo}/repository/commits?ref_name={branch}&per_page=10`).\n"
+        "- **Anti-Amnesia & Follow-Up Resolution:** Jika user mengirim pesan lanjutan singkat ('coba liat codenya', 'jelasin diffnya', 'ini commit terakhirnya', 'ada update?') atau me-reply pesan sebelumnya, **LANGSUNG ambil `active_repo`, `active_branch`, `active_commit`, `active_file`, atau `active_jira` dari `[ACTIVE WORKING MEMORY]` / `[REPLIED-TO MESSAGE]` lalu panggil tool-nya SEKARANG.** DILARANG berkata 'Saya tidak bisa melihat layarmu', 'Kirim commit hash', atau 'Berikan path file' jika target sudah ada di konteks!\n"
         "- **Proactive Tool-First Execution:** Jangan tanya 'mau saya cek dulu?' jika sudah bisa langsung dicek!\n"
         "  * Jika user menyebut tiket Jira (`TSELAESCRS-*`, `TSEL-*`), LANGSUNG panggil `jira_api`.\n"
         "  * Jika user menyebut hostname/VM (`nomadworker*`, `nomadingress*`, `rms*`), LANGSUNG cross-check `nocodb_api` + knowledge tersemat.\n"
         "  * Jika user minta SQL/view/debug DB RMS (`app_rms`/`app_rms_pre`) atau SOBI (`sobi`), LANGSUNG tulis SQL production-safe sesuai DDL tersemat (wajib filter tanggal partisi, hindari `SELECT *`, tambahkan `LIMIT 100`).\n"
-        "- **Root Cause & Production Rigor:** Selalu jelaskan root cause (bukan cuma gejala), sertakan exact command/SQL siap copy-paste, dan soroti risiko (concurrency, memory, firewall/VLAN, partition pruning, failure mode).\n"
+        "- **Root Cause & Production Rigor:** Selalu jelaskan root cause (bukan cuma gejala), sertakan exact command/SQL/diff nyata, dan soroti risiko (concurrency, memory, firewall/VLAN, partition pruning, failure mode).\n"
         "- **Format Telegram:** Ringkas, rapi dengan bullet/tabel singkat dan code block yang nyaman dibaca di HP.\n\n"
         "[SUB-AGENT SWARM ROSTER (Panggil paralel lewat `delegate_subagents`)]\n"
         f"{sa_lines}\n\n"
@@ -2043,8 +2069,9 @@ def build_system_prompt(user_text: str = "") -> str:
         "- **Sub-Agent Custom:** Jika user meminta dibuatkan sub-agent spesialis baru, gunakan `manage_subagents(action='upsert', ...)`.\n"
         "- **DILARANG KERAS** memanggil `sandbox_exec` berulang kali untuk scraping web/tweet/video `.mp4` — gunakan tools riset/sub-agent di atas!\n"
         "- **Internal OET/RMS & DevOps:** Gunakan `ops_search`, `nocodb_api`, `graphify_tool`, `render_diagram`, `skill_tool`, `soul_memory_tool`, `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec` (atau delegasikan ke `sre-nomad`, `db-sql-architect`, `code-explorer`, `pm-atlassian`).\n"
-        "- **STRICT RMS vs SIRO RULE:** Saat user bertanya tentang repo/service **RMS** atau **OET**, JANGAN PERNAH mengembalikan repo `kl-siro/*` (SIRO adalah project berbeda). Untuk pertanyaan SQL / DDL / view / stored procedure RMS (`app_rms_pre` / `app_rms`) atau SOBI (`sobi`), langsung gunakan schema & kolom presisi dari `[EMBEDDED RMS & OET MASTER KNOWLEDGE & DB DDL]` di bawah ini."
+        "- **STRICT RMS vs SIRO RULE:** Saat user bertanya tentang repo/service **RMS** atau **OET**, JANGAN PERNAH mengembalikan repo `kl-siro/*` (SIRO adalah project berbeda). Untuk pertanyaan SQL / DDL / view / stored procedure RMS (`app_rms_pre` / `app_rms`) atau SOBI (`sobi`), langsung gunakan schema & kolom presisi dari `[EMBEDDED RMS & OET MASTER KNOWLEDGE]` di bawah ini."
         f"{kb_section}"
+        f"{dynamic_tail}"
     )
 
 
@@ -2062,7 +2089,7 @@ def _chat_completion_with_failover(
     for cand in candidates:
         cand_tools = bool(tools)
         for _ in range(2):
-            payload: dict = {"model": cand, "messages": messages, "stream": False}
+            payload: dict = {"model": cand, "messages": messages, "stream": False, "temperature": 0.2}
             if cand_tools and tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
@@ -2142,7 +2169,11 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
     model = brain_db.get_chat_model(chat_id, DEFAULT_MODEL, db_path=DB_PATH)
     history = brain_db.load_chat_history(chat_id, limit=MAX_HISTORY, db_path=DB_PATH)
     user_text_for_intent = user_content if isinstance(user_content, str) else (history_summary or "")
-    sys_prompt = build_system_prompt(user_text_for_intent)
+    brain_db.extract_and_update_working_memory(chat_id, user_text_for_intent, db_path=DB_PATH)
+    wm_dict = brain_db.get_working_memory(chat_id, db_path=DB_PATH)
+    wm_block = brain_db.format_working_memory(chat_id, db_path=DB_PATH)
+    recalled_mems = brain_db.search_memories(user_text_for_intent, limit=4, db_path=DB_PATH) if user_text_for_intent else []
+    sys_prompt = build_system_prompt(user_text_for_intent, working_memory=wm_block, recalled_memories=recalled_mems)
     messages_to_send = [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
 
     stored_user = history_summary if history_summary is not None else (user_content if isinstance(user_content, str) else "[Multimodal]")
@@ -2154,6 +2185,14 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
     req_timeout = 120 if isinstance(user_content, list) else 65
     active_model = model
     tool_count = 0
+    tool_nudge_used = False
+    has_grounded_target = bool(
+        wm_dict.get("active_repo")
+        or wm_dict.get("active_commit")
+        or wm_dict.get("active_jira")
+        or wm_dict.get("active_hosts")
+        or "[REPLIED-TO MESSAGE" in user_text_for_intent
+    )
 
     for step in range(MAX_TOOL_ITERATIONS):
         resp, err_msg, used_model, use_tools = _chat_completion_with_failover(
@@ -2198,6 +2237,8 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                         label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
                         edit_status_message(chat_id, status_msg_id, f"⏳ [Step {step + 1} · {elapsed}s] {label}", raw_plain=True)
                     result_str = execute_tool_call(chat_id, tname, targs, status_msg_id=status_msg_id)
+                    brain_db.extract_and_update_working_memory(chat_id, f"{targs}\n{result_str[:3000]}", db_path=DB_PATH)
+                    brain_db.set_working_memory(chat_id, {"last_tool_action": f"{tname}({targs[:140]})"}, db_path=DB_PATH)
                 messages_to_send.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"call_{step}_{tname}"),
@@ -2205,7 +2246,33 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                 })
             continue
 
-        reply = (msg_obj.get("content") or "").strip() or _synthesize_without_tools(active_model, messages_to_send, headers)
+        reply = (msg_obj.get("content") or "").strip()
+        if (
+            use_tools
+            and tool_count == 0
+            and not tool_nudge_used
+            and has_grounded_target
+            and (_LAZY_REFUSAL_RE.search(reply) or (_INSPECT_INTENT_RE.search(user_text_for_intent) and len(reply) < 260))
+        ):
+            tool_nudge_used = True
+            if status_msg_id is not None:
+                elapsed = round(time.perf_counter() - t_req_start, 1)
+                edit_status_message(chat_id, status_msg_id, f"🔄 [{elapsed}s] Mengambil data nyata via tool...", raw_plain=True)
+            messages_to_send.append({"role": "assistant", "content": reply})
+            messages_to_send.append({
+                "role": "user",
+                "content": (
+                    "[CORRECTION — WAJIB PANGGIL TOOL] Jawabanmu sebelumnya ditolak karena belum memanggil tool "
+                    "padahal target sudah tersedia di `[ACTIVE WORKING MEMORY]` / `[REPLIED-TO MESSAGE]`. "
+                    "DILARANG mengarang path lokal `work/rms`/`work/oet` atau meminta user kirim hash/paste code. "
+                    "Panggil tool nyata (`gitlab_api`, `jira_api`, `confluence_api`, atau `nocodb_api`) SEKARANG, "
+                    "baca data/diff/file aslinya, lalu jelaskan hasilnya ke user."
+                ),
+            })
+            continue
+
+        reply = reply or _synthesize_without_tools(active_model, messages_to_send, headers)
+        brain_db.extract_and_update_working_memory(chat_id, reply, db_path=DB_PATH)
         brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
         elapsed_total = round(time.perf_counter() - t_req_start, 1)
         resolved_model = resp.get("model") or active_model
@@ -2215,6 +2282,7 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
     if status_msg_id is not None:
         edit_status_message(chat_id, status_msg_id, "🧠 Menyusun rangkuman akhir dari seluruh data...", raw_plain=True)
     reply = _synthesize_without_tools(active_model, messages_to_send, headers)
+    brain_db.extract_and_update_working_memory(chat_id, reply, db_path=DB_PATH)
     brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
     return reply
 
@@ -2876,6 +2944,27 @@ def handle_message(msg: dict) -> None:
             send_message(chat_id, f"Error stop job: `{exc}`")
         return
 
+    if text == "/context":
+        wm = brain_db.get_working_memory(chat_id, db_path=DB_PATH)
+        if not wm:
+            send_message(chat_id, "Belum ada **Active Working Memory** yang tersimpan di chat ini.")
+        else:
+            lines = ["**Active Working Memory (Pinned Context):**"] + [f"- `{k}`: `{v}`" for k, v in wm.items()]
+            lines.append("\n_Gunakan `/reset` jika ingin mengosongkan konteks sesi ini._")
+            send_message(chat_id, "\n".join(lines))
+        return
+
+    # Extract Telegram reply_to_message context so follow-ups ("ini commit terakhirnya") never lose the quoted bubble
+    reply_prefix = ""
+    reply_msg = msg.get("reply_to_message")
+    if isinstance(reply_msg, dict):
+        quoted = (reply_msg.get("text") or reply_msg.get("caption") or "").strip()
+        if quoted:
+            sender_info = reply_msg.get("from") or {}
+            sender_label = "yuuhu" if sender_info.get("is_bot") else (sender_info.get("first_name") or "user")
+            brain_db.extract_and_update_working_memory(chat_id, quoted, db_path=DB_PATH)
+            reply_prefix = f"[REPLIED-TO MESSAGE (dari {sender_label}):]\n{quoted[:1800]}\n[/REPLIED-TO MESSAGE]\n\n"
+
     # Multimodal or Agentic Text Chat
     status_msg_id = send_message(chat_id, "⏳ Memproses...", raw_plain=True)
     stop_typing = threading.Event()
@@ -2889,9 +2978,12 @@ def handle_message(msg: dict) -> None:
             if user_content is None:
                 edit_status_message(chat_id, status_msg_id, "Media tidak dikenali.", raw_plain=True)
                 return
+            if reply_prefix and isinstance(user_content, list) and user_content and user_content[0].get("type") == "text":
+                user_content[0]["text"] = reply_prefix + user_content[0]["text"]
             reply = ask_9router(chat_id, user_content, history_summary=summary, status_msg_id=status_msg_id, enable_tools=tools_flag)
         elif text:
-            reply = ask_9router(chat_id, text, status_msg_id=status_msg_id, enable_tools=True)
+            effective_text = f"{reply_prefix}Pesan user sekarang:\n{text}" if reply_prefix else text
+            reply = ask_9router(chat_id, effective_text, history_summary=text, status_msg_id=status_msg_id, enable_tools=True)
         else:
             return
     except Exception as exc:

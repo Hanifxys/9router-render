@@ -102,6 +102,14 @@ def init_db(db_path: Path = DB_PATH) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_chat_messages_chat ON chat_messages(chat_id, id);
 
+            CREATE TABLE IF NOT EXISTS chat_working_memory (
+                chat_id INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, key)
+            );
+
             CREATE TABLE IF NOT EXISTS subagents (
                 name TEXT PRIMARY KEY,
                 role TEXT NOT NULL,
@@ -719,6 +727,116 @@ def clear_chat_history(chat_id: int, db_path: Path = DB_PATH) -> None:
         return
     with _connect(db_path) as conn:
         conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,))
+        try:
+            conn.execute("DELETE FROM chat_working_memory WHERE chat_id = ?", (chat_id,))
+        except sqlite3.OperationalError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Structured Per-Chat Working Memory (Pinned Active Thread Context)
+# ---------------------------------------------------------------------------
+
+_WM_REPO_RE = re.compile(
+    r"\b((?:kl-rms-re-eng|kl-rms|oet-re-eng|kl-oet|klik-digital|telkomsel-rms|telkomsel-oet)/[A-Za-z0-9._-]+)\b"
+)
+_WM_COMMIT_RE = re.compile(
+    r"(?:commit[:\s/`#]+|/-/commit/)([0-9a-f]{7,40})\b",
+    re.IGNORECASE,
+)
+_WM_FILE_RE = re.compile(
+    r"\b([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:go|py|ts|tsx|js|jsx|sql|hcl|yaml|yml|json|toml|sh|md|dockerfile|env|conf))\b",
+    re.IGNORECASE,
+)
+_WM_BRANCH_RE = re.compile(
+    r"\bbranch\s+[`'\"]?([A-Za-z0-9._/-]{2,60})[`'\"]?|\bref(?:_name)?=([A-Za-z0-9._/-]{2,60})\b|\b(development|staging|preprod|production|main|master)\b",
+    re.IGNORECASE,
+)
+_WM_JIRA_RE = re.compile(r"\b((?:TSELAESCRS|TSEL|OET|RMS|AESC)-\d{1,6})\b")
+_WM_HOST_RE = re.compile(
+    r"(?<![/-])\b((?:nomadworker|nomadingress|nomadserver)[a-z0-9_-]{2,25}|(?:rms|oet)(?:app|db|redis|web|api|prod|preprod|worker|ingress)[a-z0-9_-]{0,20})\b",
+    re.IGNORECASE,
+)
+
+
+def set_working_memory(chat_id: int, updates: dict[str, str], db_path: Path = DB_PATH) -> None:
+    if not updates:
+        return
+    now = int(time.time())
+    with _connect(db_path) as conn:
+        for k, v in updates.items():
+            val = (v or "").strip()
+            if not k or not val:
+                continue
+            conn.execute(
+                "INSERT INTO chat_working_memory(chat_id, key, value, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(chat_id, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (chat_id, k.strip(), val[:500], now),
+            )
+
+
+def get_working_memory(chat_id: int, db_path: Path = DB_PATH) -> dict[str, str]:
+    if not db_path.exists():
+        return {}
+    try:
+        with _connect(db_path) as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM chat_working_memory WHERE chat_id = ? ORDER BY updated_at DESC",
+                (chat_id,),
+            ).fetchall()
+            return {r["key"]: r["value"] for r in rows}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def format_working_memory(chat_id: int, db_path: Path = DB_PATH) -> str:
+    wm = get_working_memory(chat_id, db_path=db_path)
+    if not wm:
+        return ""
+    order = ("active_repo", "active_branch", "active_commit", "active_file", "active_jira", "active_hosts", "last_tool_action")
+    lines = ["[ACTIVE WORKING MEMORY — PINNED CONTEXT FOR THIS CHAT]"]
+    seen = set()
+    for k in order:
+        if k in wm:
+            lines.append(f"- {k}: {wm[k]}")
+            seen.add(k)
+    for k, v in wm.items():
+        if k not in seen:
+            lines.append(f"- {k}: {v}")
+    return "\n".join(lines)
+
+
+def extract_and_update_working_memory(chat_id: int, text: str, db_path: Path = DB_PATH) -> dict[str, str]:
+    if not text or not isinstance(text, str):
+        return {}
+    updates: dict[str, str] = {}
+    repos = _WM_REPO_RE.findall(text)
+    if repos:
+        updates["active_repo"] = repos[-1]
+    commits = _WM_COMMIT_RE.findall(text)
+    if commits:
+        # Prefer full/longer SHA if present
+        updates["active_commit"] = max(commits, key=len)
+    files = _WM_FILE_RE.findall(text)
+    if files:
+        updates["active_file"] = files[-1]
+    branch_matches = _WM_BRANCH_RE.findall(text)
+    if branch_matches:
+        for grp in reversed(branch_matches):
+            val = next((g for g in grp if g), "")
+            if val and val.lower() not in ("dev", "ini", "yang", "di", "ke"):
+                updates["active_branch"] = val
+                break
+    jiras = _WM_JIRA_RE.findall(text)
+    if jiras:
+        updates["active_jira"] = jiras[-1]
+    hosts = _WM_HOST_RE.findall(text)
+    if hosts:
+        uniq = list(dict.fromkeys(h.lower() for h in hosts))[:5]
+        updates["active_hosts"] = ", ".join(uniq)
+    if updates:
+        set_working_memory(chat_id, updates, db_path=db_path)
+    return updates
 
 
 def safe_sqlite_backup(src_db: Path, dst_db: Path) -> None:
