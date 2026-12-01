@@ -843,10 +843,15 @@ def seed_default_subagents(conn: sqlite3.Connection) -> None:
             "VALUES (?, ?, ?, ?, ?, ?)",
             (sa["name"], sa["role"], sa["model"], sa["tools_csv"], sa["system_prompt"], now),
         )
-    # Heal any previously synced subagents still pointing to removed Antigravity (`ag/*`) or `worker-fast`
+    # Heal any previously synced subagents & chat sessions still pointing to removed Antigravity (`ag/*`) or `worker-fast`
     conn.execute(
         "UPDATE subagents SET model = 'yuuhu-auto', updated_at = ? "
         "WHERE model LIKE 'ag/%' OR model = 'worker-fast' OR model = ''",
+        (now,),
+    )
+    conn.execute(
+        "UPDATE chat_models SET model = 'yuuhu-auto', updated_at = ? "
+        "WHERE model LIKE 'ag/%' OR model IN ('worker-fast', 'frontier-planner', '')",
         (now,),
     )
 

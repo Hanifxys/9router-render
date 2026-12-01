@@ -1053,8 +1053,9 @@ def _internal_multimodal_summarize(prompt_text: str, frames: list[bytes], wav_by
         content.append({"type": "image_url", "image_url": {"url": f"data:audio/wav;base64,{base64.b64encode(wav_bytes).decode('ascii')}"}})
 
     models_to_try = [DEFAULT_MODEL]
-    if "worker-fast" not in models_to_try:
-        models_to_try.append("worker-fast")
+    for fb in ("gemini/gemini-2.5-flash", "vengetic/nemotron-3.5-super-vl:free"):
+        if fb not in models_to_try:
+            models_to_try.append(fb)
 
     last_err = ""
     for m in models_to_try:
@@ -2537,13 +2538,12 @@ def handle_message(msg: dict) -> None:
             f"**9Router Antigravity Mobile Edition** (`{active}`)\n"
             f"SQLite Brain: `{stats.get('skills', 0)}` Skills | `{stats.get('subagents', 0)}` Subagents | `{stats.get('ops_docs', 0)}` Nomad/Ops | `{stats.get('graph_nodes', 0)}` Graph Nodes\n\n"
             f"**Model & Speed:**\n"
-            f"- `/neon` — `ag/gemini-4-neon-low` *(Default super cepat)*\n"
-            f"- `/fast` — `worker-fast` *(Neon Medium + Hydrogen)*\n"
-            f"- `/planner` — `frontier-planner` *(Claude 5.5 + Carbon `87.3 tok/s`)*\n"
-            f"- `/turbo` — `ag/gemini-4-hydrogen-low` *(`21.9 tok/s`)*\n"
+            f"- `/neon` — `yuuhu-auto` *(Default Auto-Failover: Gemini 2.5 Flash -> Vengetic)*\n"
+            f"- `/fast` — `gemini/gemini-2.5-flash` *(Google AI Studio — Native Vision)*\n"
+            f"- `/turbo` — `vengetic/nemotron-3.5-super-vl:free` *(Vengetic Free VL)*\n"
             f"- `/bench` | `/keepalive` | `/health` — benchmark, keep-alive & RAM/uptime\n\n"
             f"**Sub-Agent Swarm & Dunia Luar:**\n"
-            f"- `/agents` — lihat semua sub-agent (`web-scout`, `media-analyst`, `social-pulse`, `net-recon`, `sandbox-coder`, `sre-nomad`, `code-explorer`, `pm-atlassian`)\n"
+            f"- `/agents` — lihat semua sub-agent (`db-sql-architect`, `sre-nomad`, `code-explorer`, `pm-atlassian`, `web-scout`, `media-analyst`, `social-pulse`, `net-recon`, `sandbox-coder`)\n"
             f"- `/agent <nama> <tugas>` — panggil sub-agent spesifik secara langsung\n"
             f"- `/swarm <tugas>` — kerahkan multi sub-agent paralel\n"
             f"- `/rangkum <url>` | `/yt <url>` — rangkum YouTube, video X, TikTok, artikel web\n"
@@ -2562,23 +2562,23 @@ def handle_message(msg: dict) -> None:
         return
 
     if text == "/neon":
-        brain_db.set_chat_model(chat_id, "ag/gemini-4-neon-low", db_path=DB_PATH)
-        send_message(chat_id, "Model -> `ag/gemini-4-neon-low` (fast default)")
+        brain_db.set_chat_model(chat_id, "yuuhu-auto", db_path=DB_PATH)
+        send_message(chat_id, "Model -> `yuuhu-auto` (Auto-Failover: Gemini 2.5 Flash -> Vengetic)")
         return
 
     if text == "/fast":
-        brain_db.set_chat_model(chat_id, "worker-fast", db_path=DB_PATH)
-        send_message(chat_id, "Model -> `worker-fast`")
+        brain_db.set_chat_model(chat_id, "gemini/gemini-2.5-flash", db_path=DB_PATH)
+        send_message(chat_id, "Model -> `gemini/gemini-2.5-flash`")
         return
 
     if text == "/planner":
-        brain_db.set_chat_model(chat_id, "frontier-planner", db_path=DB_PATH)
-        send_message(chat_id, "Model -> `frontier-planner` (Claude 5.5 / Carbon)")
+        brain_db.set_chat_model(chat_id, "yuuhu-auto", db_path=DB_PATH)
+        send_message(chat_id, "Model -> `yuuhu-auto`")
         return
 
     if text == "/turbo":
-        brain_db.set_chat_model(chat_id, "ag/gemini-4-hydrogen-low", db_path=DB_PATH)
-        send_message(chat_id, "Model -> `ag/gemini-4-hydrogen-low`")
+        brain_db.set_chat_model(chat_id, "vengetic/nemotron-3.5-super-vl:free", db_path=DB_PATH)
+        send_message(chat_id, "Model -> `vengetic/nemotron-3.5-super-vl:free`")
         return
 
     if text == "/bench":
