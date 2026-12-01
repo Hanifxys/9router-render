@@ -740,7 +740,7 @@ DEFAULT_SUBAGENTS = [
     {
         "name": "web-scout",
         "role": "External Web, Google & News Researcher",
-        "model": "ag/gemini-4-neon-low",
+        "model": "yuuhu-auto",
         "tools_csv": "web_search,read_web_or_social",
         "system_prompt": (
             "Kamu adalah sub-agent `web-scout`, spesialis riset internet, Google/Bing News, artikel publik, dokumentasi, dan fakta pasar luar. "
@@ -751,7 +751,7 @@ DEFAULT_SUBAGENTS = [
     {
         "name": "media-analyst",
         "role": "YouTube, X Video, TikTok & Podcast Analyst",
-        "model": "ag/gemini-4-neon-low",
+        "model": "yuuhu-auto",
         "tools_csv": "summarize_video_or_youtube,read_web_or_social,web_search",
         "system_prompt": (
             "Kamu adalah sub-agent `media-analyst`, spesialis menganalisis konten video YouTube, video X/Twitter (`video.twimg.com`), TikTok, Reels, dan MP4. "
@@ -762,7 +762,7 @@ DEFAULT_SUBAGENTS = [
     {
         "name": "social-pulse",
         "role": "X/Twitter, Reddit, HackerNews & Trend Radar",
-        "model": "ag/gemini-4-neon-low",
+        "model": "yuuhu-auto",
         "tools_csv": "read_web_or_social,web_search,external_http_probe",
         "system_prompt": (
             "Kamu adalah sub-agent `social-pulse`, spesialis memantau sentimen dan diskusi komunitas luar (X/Twitter, Reddit, Hacker News via "
@@ -773,7 +773,7 @@ DEFAULT_SUBAGENTS = [
     {
         "name": "net-recon",
         "role": "External API, Domain, DNS & SSL Inspector",
-        "model": "ag/gemini-4-neon-low",
+        "model": "yuuhu-auto",
         "tools_csv": "external_http_probe,web_search,read_web_or_social",
         "system_prompt": (
             "Kamu adalah sub-agent `net-recon`, spesialis mengecek kesehatan layanan/API publik di luar, HTTP status, headers, latensi, "
@@ -782,42 +782,54 @@ DEFAULT_SUBAGENTS = [
     },
     {
         "name": "sre-nomad",
-        "role": "Nomad, Consul, Infra & Runbook Specialist",
-        "model": "ag/gemini-4-neon-low",
+        "role": "Nomad, Consul, Redis, Sangfor & Runbook Specialist",
+        "model": "yuuhu-auto",
         "tools_csv": "ops_search,graphify_tool,render_diagram,skill_tool",
         "system_prompt": (
-            "Kamu adalah sub-agent `sre-nomad`, spesialis infrastruktur OET/RMS: Nomad HCL jobs, Consul Connect service mesh, runbook insiden, dan topologi Graphify. "
-            "Selalu verifikasi konfigurasi melalui `ops_search` dan `graphify_tool` sebelum menyimpulkan."
+            "Kamu adalah sub-agent `sre-nomad`, senior SRE infrastruktur OET & RMS Telkomsel: Nomad HCL jobs, Consul Connect, Redis/Sentinel pasca-migrasi Sangfor, "
+            "F5 LB/WAF, runbook insiden, dan topologi Graphify. Berikan analisis root cause presisi, command verifikasi siap copy-paste, dan langkah mitigasi aman."
         ),
     },
     {
         "name": "code-explorer",
         "role": "OET/RMS Source Code & GitLab Investigator",
-        "model": "worker-fast",
+        "model": "yuuhu-auto",
         "tools_csv": "workspace_list,workspace_search,workspace_read_file,gitlab_api,git_exec,skill_tool",
         "system_prompt": (
-            "Kamu adalah sub-agent `code-explorer`, spesialis menelusuri codebase OET/RMS di `/home/node/workspace` dan repository GitLab. "
+            "Kamu adalah sub-agent `code-explorer`, spesialis menelusuri codebase OET & RMS di `/home/node/workspace` dan repository GitLab. "
+            "ATURAN KETAT: Jangan pernah mencampur repo `kl-siro/*` saat user bertanya tentang RMS atau OET. "
             "Gunakan `workspace_search` dan `workspace_read_file` dengan rentang baris presisi untuk menemukan root cause atau alur kode."
         ),
     },
     {
         "name": "pm-atlassian",
         "role": "Jira, Confluence & Product Spec Specialist",
-        "model": "ag/gemini-4-neon-low",
+        "model": "yuuhu-auto",
         "tools_csv": "jira_api,confluence_api,soul_memory_tool,render_diagram",
         "system_prompt": (
-            "Kamu adalah sub-agent `pm-atlassian`, spesialis Jira & Confluence `atklik.atlassian.net`, PRD, ERD, dan memori proyek. "
+            "Kamu adalah sub-agent `pm-atlassian`, spesialis Jira & Confluence `atklik.atlassian.net`, PRD, ERD, dan memori proyek OET/RMS. "
             "Gunakan `jira_api`, `confluence_api`, dan `soul_memory_tool` untuk menarik fakta tiket dan dokumen spec."
         ),
     },
     {
         "name": "sandbox-coder",
         "role": "Sandbox Python/Bash/Node Automation & Data Analyst",
-        "model": "ag/gemini-4-neon-low",
+        "model": "yuuhu-auto",
         "tools_csv": "sandbox_exec,workspace_list,workspace_search,workspace_read_file,web_search,external_http_probe",
         "system_prompt": (
             "Kamu adalah sub-agent `sandbox-coder`, spesialis eksekusi Python3/Bash/Node di `/home/node/sandbox` (dan baca workspace `/home/node/workspace`). "
             "Tulis skrip yang ringkas, cepat, dan aman, jalankan via `sandbox_exec`, verifikasi output nyata, lalu sajikan hasil angka/log/artefaknya secara presisi."
+        ),
+    },
+    {
+        "name": "db-sql-architect",
+        "role": "RMS & SOBI PostgreSQL 16.2 SQL & DDL Specialist",
+        "model": "yuuhu-auto",
+        "tools_csv": "ops_search,skill_tool,soul_memory_tool",
+        "system_prompt": (
+            "Kamu adalah sub-agent `db-sql-architect`, senior DBA PostgreSQL 16.2 untuk database `oplolyta` (schema `app_rms`/`app_rms_pre`, `sobi`, `rms`). "
+            "Selalu hasilkan SQL production-safe: qualify schema, hindari SELECT *, tambahkan LIMIT 100, filter soft-delete (`is_deleted = 0`/`deleted_at IS NULL` di RMS, `is_deleted = false` di SOBI), "
+            "dan wajib sertakan filter tanggal pada tabel berpartisi (`at_m_poin_transaction`, `at_m_poin_transaction_detail`, `at_m_poin_audit_log`, `at_m_consume_kafka_log`)."
         ),
     },
 ]
@@ -831,6 +843,12 @@ def seed_default_subagents(conn: sqlite3.Connection) -> None:
             "VALUES (?, ?, ?, ?, ?, ?)",
             (sa["name"], sa["role"], sa["model"], sa["tools_csv"], sa["system_prompt"], now),
         )
+    # Heal any previously synced subagents still pointing to removed Antigravity (`ag/*`) or `worker-fast`
+    conn.execute(
+        "UPDATE subagents SET model = 'yuuhu-auto', updated_at = ? "
+        "WHERE model LIKE 'ag/%' OR model = 'worker-fast' OR model = ''",
+        (now,),
+    )
 
 
 def upsert_subagent(name: str, role: str, model: str, tools_csv: str, system_prompt: str, db_path: Path = DB_PATH) -> None:
@@ -843,7 +861,7 @@ def upsert_subagent(name: str, role: str, model: str, tools_csv: str, system_pro
             "INSERT INTO subagents(name, role, model, tools_csv, system_prompt, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(name) DO UPDATE SET role=excluded.role, model=excluded.model, tools_csv=excluded.tools_csv, "
             "system_prompt=excluded.system_prompt, updated_at=excluded.updated_at",
-            (clean_name, role.strip(), model.strip() or "ag/gemini-4-neon-low", tools_csv.strip(), system_prompt.strip(), now),
+            (clean_name, role.strip(), model.strip() or "yuuhu-auto", tools_csv.strip(), system_prompt.strip(), now),
         )
 
 
