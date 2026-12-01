@@ -55,17 +55,47 @@ fi
 ) &
 WATCH_PID=$!
 
-# 5. Start lightweight 24/7 Telegram Bot bridge with auto-restart watchdog
+# 5. Start lightweight 24/7 Telegram Bot bridge AFTER 9Router binds $PORT, with crash-loop alert watchdog
 (
   STOP_BOT=0
+  CRASH_COUNT=0
   trap 'STOP_BOT=1; [ -n "${BOT_CHILD}" ] && kill "${BOT_CHILD}" 2>/dev/null || true; exit 0' TERM INT
+
+  # Wait for local 9Router HTTP server to be ready (prevents Errno 111 Connection refused on queued Telegram messages)
+  READY=0
+  i=0
+  while [ "$i" -lt 30 ] && [ "${STOP_BOT}" -eq 0 ]; do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${PORT:-10000}/login" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    i=$((i + 1))
+    sleep 2
+  done
+  echo "[watchdog] 9Router local port ${PORT:-10000} ready=${READY} (waited $((i * 2))s), starting telegram_bot.py..."
+
   while [ "${STOP_BOT}" -eq 0 ]; do
-    python3 /app/telegram_bot.py &
+    START_TS=$(date +%s)
+    python3 /app/telegram_bot.py >/tmp/tg_bot.log 2>&1 &
     BOT_CHILD=$!
     wait "${BOT_CHILD}" 2>/dev/null || true
     [ "${STOP_BOT}" -eq 1 ] && break
-    echo "[watchdog] telegram_bot.py exited, restarting in 3s..."
-    sleep 3
+    cat /tmp/tg_bot.log | tail -n 20 || true
+    RUN_SECS=$(($(date +%s) - START_TS))
+    if [ "${RUN_SECS}" -lt 30 ]; then
+      CRASH_COUNT=$((CRASH_COUNT + 1))
+    else
+      CRASH_COUNT=1
+    fi
+    echo "[watchdog] telegram_bot.py exited after ${RUN_SECS}s (consecutive_crashes=${CRASH_COUNT}), restarting in 5s..."
+    if [ "${CRASH_COUNT}" -eq 3 ] && [ -n "${TELEGRAM_BOT_TOKEN}" ] && [ -n "${TELEGRAM_ALLOWED_USER_IDS}" ]; then
+      ADMIN_ID=$(echo "${TELEGRAM_ALLOWED_USER_IDS}" | cut -d',' -f1 | tr -d ' ')
+      ERR_TAIL=$(tail -n 8 /tmp/tg_bot.log 2>/dev/null | tr '\n' ' ' | cut -c1-350)
+      curl -fsS --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        -d "chat_id=${ADMIN_ID}" \
+        --data-urlencode "text=[ALERT] yuuhu telegram_bot.py crash loop (3x). Last log: ${ERR_TAIL}" >/dev/null 2>&1 || true
+    fi
+    sleep 5
   done
 ) &
 TG_PID=$!

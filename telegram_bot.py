@@ -82,7 +82,7 @@ keepalive_state = {"ok": 0, "err": 0, "last_code": 0, "last_ms": 0, "last_time":
 
 BOT_START_TS = time.time()
 SANDBOX_SEM = threading.Semaphore(2)
-FFMPEG_SEM = threading.Semaphore(2)
+FFMPEG_SEM = threading.Semaphore(1)
 FAILOVER_MODELS = (
     "yuuhu-auto",
     "gemini/gemini-2.5-flash",
@@ -2080,6 +2080,9 @@ def _chat_completion_with_failover(
             except Exception as exc:
                 last_err = f"{cand}: {exc}"
                 print(f"[failover] {last_err}", flush=True)
+                if "connection refused" in str(exc).lower() or "errno 111" in str(exc).lower():
+                    time.sleep(2.5)
+                    continue
                 break
 
     return None, f"9Router failover exhausted ({last_err[:320]})", model, bool(tools)

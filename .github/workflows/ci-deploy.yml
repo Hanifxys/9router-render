@@ -12,10 +12,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate shell & Python scripts
+      - name: Validate shell & Python scripts + Runtime Smoke Test
         run: |
           sh -n entrypoint.sh
           python3 -m py_compile brain_db.py sync_state.py telegram_bot.py
+          python3 - <<'PY'
+          import os, tempfile
+          from pathlib import Path
+          tmp = Path(tempfile.mkdtemp())
+          os.environ["AGENT_BUNDLE_DIR"] = str(tmp)
+          os.environ["SANDBOX_DIR"] = str(tmp / "sb")
+          os.environ["WORKSPACE_DIR"] = str(tmp / "ws")
+          os.environ["BRAIN_DB_PATH"] = str(tmp / "brain.db")
+          import brain_db, telegram_bot
+          brain_db.set_chat_model(1, "ag/gemini-4-neon-low", db_path=brain_db.DB_PATH)
+          brain_db.init_db(brain_db.DB_PATH)
+          assert brain_db.get_chat_model(1, "yuuhu-auto", db_path=brain_db.DB_PATH) == "yuuhu-auto"
+          prompt = telegram_bot.build_system_prompt()
+          assert len(prompt) > 1000, "System prompt unexpectedly empty"
+          print(f"CI SMOKE TEST OK: prompt={len(prompt)} chars, subagents={len(brain_db.list_subagents(brain_db.DB_PATH))}")
+          PY
 
       - name: Dry-run Docker build check
         run: docker build --no-cache -t 9router-render:ci .
