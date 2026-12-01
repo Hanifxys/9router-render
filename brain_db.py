@@ -810,6 +810,16 @@ DEFAULT_SUBAGENTS = [
             "Gunakan `jira_api`, `confluence_api`, dan `soul_memory_tool` untuk menarik fakta tiket dan dokumen spec."
         ),
     },
+    {
+        "name": "sandbox-coder",
+        "role": "Sandbox Python/Bash/Node Automation & Data Analyst",
+        "model": "ag/gemini-4-neon-low",
+        "tools_csv": "sandbox_exec,workspace_list,workspace_search,workspace_read_file,web_search,external_http_probe",
+        "system_prompt": (
+            "Kamu adalah sub-agent `sandbox-coder`, spesialis eksekusi Python3/Bash/Node di `/home/node/sandbox` (dan baca workspace `/home/node/workspace`). "
+            "Tulis skrip yang ringkas, cepat, dan aman, jalankan via `sandbox_exec`, verifikasi output nyata, lalu sajikan hasil angka/log/artefaknya secara presisi."
+        ),
+    },
 ]
 
 

@@ -40,12 +40,34 @@ elif [ "${ENABLE_QUICK_TUNNEL}" = "true" ]; then
   CF_PID=$!
 fi
 
-# 4. Start background state sync watcher
-python3 /app/sync_state.py watch &
+# 4. Start background state sync watcher with auto-restart watchdog
+(
+  STOP_WATCH=0
+  trap 'STOP_WATCH=1; [ -n "${WATCH_CHILD}" ] && kill "${WATCH_CHILD}" 2>/dev/null || true; exit 0' TERM INT
+  while [ "${STOP_WATCH}" -eq 0 ]; do
+    python3 /app/sync_state.py watch &
+    WATCH_CHILD=$!
+    wait "${WATCH_CHILD}" 2>/dev/null || true
+    [ "${STOP_WATCH}" -eq 1 ] && break
+    echo "[watchdog] sync_state watch exited, restarting in 5s..."
+    sleep 5
+  done
+) &
 WATCH_PID=$!
 
-# 5. Start lightweight 24/7 Telegram Bot bridge (if TELEGRAM_BOT_TOKEN is set)
-python3 /app/telegram_bot.py &
+# 5. Start lightweight 24/7 Telegram Bot bridge with auto-restart watchdog
+(
+  STOP_BOT=0
+  trap 'STOP_BOT=1; [ -n "${BOT_CHILD}" ] && kill "${BOT_CHILD}" 2>/dev/null || true; exit 0' TERM INT
+  while [ "${STOP_BOT}" -eq 0 ]; do
+    python3 /app/telegram_bot.py &
+    BOT_CHILD=$!
+    wait "${BOT_CHILD}" 2>/dev/null || true
+    [ "${STOP_BOT}" -eq 1 ] && break
+    echo "[watchdog] telegram_bot.py exited, restarting in 3s..."
+    sleep 3
+  done
+) &
 TG_PID=$!
 
 # 5b. Built-in 24/7 Public Edge Keep-Alive (prevents Render 15m idle spin-down even if GitHub Actions cron is off)

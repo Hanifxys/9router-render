@@ -80,6 +80,79 @@ jobs: dict[int, dict] = {}
 job_counter = 0
 keepalive_state = {"ok": 0, "err": 0, "last_code": 0, "last_ms": 0, "last_time": "never", "last_error": ""}
 
+BOT_START_TS = time.time()
+SANDBOX_SEM = threading.Semaphore(2)
+FFMPEG_SEM = threading.Semaphore(2)
+FAILOVER_MODELS = ("worker-fast", "ag/gemini-4-hydrogen-low")
+
+_CACHE_TTL_SECONDS = 120.0
+_CACHE_MAX_ITEMS = 64
+_EXT_CACHE: dict[str, tuple[float, str]] = {}
+_cache_lock = threading.Lock()
+
+
+def _cache_get(key: str) -> str | None:
+    now = time.monotonic()
+    with _cache_lock:
+        item = _EXT_CACHE.get(key)
+        if not item:
+            return None
+        ts, val = item
+        if now - ts > _CACHE_TTL_SECONDS:
+            _EXT_CACHE.pop(key, None)
+            return None
+        return val
+
+
+def _cache_set(key: str, value: str) -> None:
+    if not value:
+        return
+    now = time.monotonic()
+    with _cache_lock:
+        if len(_EXT_CACHE) >= _CACHE_MAX_ITEMS:
+            oldest = min(_EXT_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _EXT_CACHE.pop(oldest, None)
+        _EXT_CACHE[key] = (now, value)
+
+
+def _get_container_health() -> dict:
+    uptime_s = max(0, int(time.time() - BOT_START_TS))
+    hrs, rem = divmod(uptime_s, 3600)
+    mins, secs = divmod(rem, 60)
+    mem_avail_mb = mem_total_mb = rss_mb = None
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.exists():
+            kv = {}
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    nums = re.findall(r"\d+", v)
+                    if nums:
+                        kv[k.strip()] = int(nums[0])
+            if "MemTotal" in kv:
+                mem_total_mb = round(kv["MemTotal"] / 1024, 1)
+            if "MemAvailable" in kv:
+                mem_avail_mb = round(kv["MemAvailable"] / 1024, 1)
+        status_p = Path("/proc/self/status")
+        if status_p.exists():
+            m = re.search(r"VmRSS:\s+(\d+)\s+kB", status_p.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                rss_mb = round(int(m.group(1)) / 1024, 1)
+    except Exception:
+        pass
+    with state_lock:
+        ka = dict(keepalive_state)
+        active_jobs = sum(1 for j in jobs.values() if j.get("status") == "RUNNING")
+    return {
+        "uptime": f"{hrs}h {mins}m {secs}s",
+        "mem_total_mb": mem_total_mb,
+        "mem_avail_mb": mem_avail_mb,
+        "rss_mb": rss_mb,
+        "active_jobs": active_jobs,
+        "keepalive": ka,
+    }
+
 
 def load_secrets() -> dict:
     if SECRETS_FILE.exists():
@@ -487,12 +560,25 @@ def tool_git_exec(git_args: str, repo_dir: str = "") -> str:
     return f"exit={proc.returncode}\n{out.strip()}"[:6000]
 
 
-def tool_sandbox_exec(command: str) -> str:
+def tool_sandbox_exec(command: str, timeout_sec: int = 45, cwd: str = "") -> str:
     if not ALLOWED_IDS:
         return "Blocked: sandbox execution requires TELEGRAM_ALLOWED_USER_IDS to be set."
-    proc = subprocess.run(command, shell=True, cwd=str(SANDBOX_DIR), capture_output=True, text=True, timeout=45)
+    clean_cwd = (cwd or "").strip()
+    if clean_cwd.startswith("workspace/"):
+        target_cwd = _safe_resolve(WORKSPACE_DIR, clean_cwd[len("workspace/"):])
+    elif clean_cwd == "workspace":
+        target_cwd = WORKSPACE_DIR
+    elif clean_cwd:
+        target_cwd = _safe_resolve(WORKSPACE_DIR, clean_cwd) if (WORKSPACE_DIR / clean_cwd).exists() else _safe_resolve(SANDBOX_DIR, clean_cwd)
+    else:
+        target_cwd = SANDBOX_DIR
+    target_cwd.mkdir(parents=True, exist_ok=True)
+    tout = max(5, min(120, int(timeout_sec or 45)))
+    run_cmd = f"nice -n 10 sh -c {shlex.quote(command)}" if (os.name != "nt" and shutil.which("nice")) else command
+    with SANDBOX_SEM:
+        proc = subprocess.run(run_cmd, shell=True, cwd=str(target_cwd), capture_output=True, text=True, timeout=tout)
     out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-    return f"exit={proc.returncode}\n{(out.strip() or '(no output)')[:5500]}"
+    return f"exit={proc.returncode} (cwd={target_cwd.name})\n{(out.strip() or '(no output)')[:5500]}"
 
 
 # ---------------------------------------------------------------------------
@@ -632,6 +718,10 @@ def tool_web_search(query: str, max_results: int = 8) -> str:
     if not q:
         return "Error: query pencarian kosong."
     limit = max(1, min(12, int(max_results or 8)))
+    cache_key = f"ws:{q.lower()}:{limit}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
 
     combined: list[dict] = []
     seen_urls: set[str] = set()
@@ -666,7 +756,9 @@ def tool_web_search(query: str, max_results: int = 8) -> str:
         if item.get("snippet"):
             lines.append(f"   Cuplikan: {item['snippet'][:280]}")
     lines.append("\nTip: Gunakan tool `read_web_or_social` pada URL di atas untuk membaca isi lengkap artikel, atau `summarize_video_or_youtube` jika URL-nya video/YouTube.")
-    return "\n".join(lines)[:6500]
+    out = "\n".join(lines)[:6500]
+    _cache_set(cache_key, out)
+    return out
 
 
 def _fetch_fxtwitter(url: str) -> dict | None:
@@ -770,6 +862,11 @@ def tool_read_web_or_social(url: str) -> str:
     if not clean_url.startswith("http"):
         return f"URL tidak valid: {url}"
 
+    cache_key = f"rws:{clean_url}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     host = urllib.parse.urlparse(clean_url).netloc.lower()
     path_low = urllib.parse.urlparse(clean_url).path.lower()
 
@@ -794,19 +891,24 @@ def tool_read_web_or_social(url: str) -> str:
                 parts.append("\nVideo terlampir:\n" + "\n".join(tw["videos"]) + "\n(Jika user ingin tahu isi videonya, langsung panggil `summarize_video_or_youtube` pada URL video di atas.)")
             if tw.get("photos"):
                 parts.append("\nFoto terlampir:\n" + "\n".join(tw["photos"]))
-            return "\n".join(parts)[:12000]
+            out = "\n".join(parts)[:12000]
+            _cache_set(cache_key, out)
+            return out
 
     if "reddit.com" in host:
         red = _read_reddit_json(clean_url)
         if red:
+            _cache_set(cache_key, red)
             return red
 
-    # Primary clean markdown extraction via r.jina.ai
+    # Primary clean markdown extraction via r.jina.ai (12s fast timeout)
     jina_url = f"https://r.jina.ai/{clean_url}"
-    st, _, jina_body = _http_get_text(jina_url, headers={"Accept": "text/markdown, text/plain", "X-Return-Format": "markdown"}, timeout=22)
+    st, _, jina_body = _http_get_text(jina_url, headers={"Accept": "text/markdown, text/plain", "X-Return-Format": "markdown"}, timeout=12)
     low_j = jina_body.lower()
     if st == 200 and len(jina_body.strip()) >= 180 and not any(g in low_j[:1200] for g in ("verify you are human", "just a moment...", "enable javascript and cookies")):
-        return f"URL: {clean_url}\n\n{jina_body.strip()[:12000]}"
+        out = f"URL: {clean_url}\n\n{jina_body.strip()[:12000]}"
+        _cache_set(cache_key, out)
+        return out
 
     # Direct HTML fetch fallback
     st2, final_url, html_body = _http_get_text(clean_url, timeout=15)
@@ -819,7 +921,9 @@ def tool_read_web_or_social(url: str) -> str:
     low_h = html_body.lower()
     if any(g in low_h[:2500] for g in ("cf-turnstile", "g-recaptcha", "verify you are human", "just a moment...")):
         return f"Situs {clean_url} memunculkan verifikasi anti-bot/CAPTCHA sehingga konten tidak bisa diambil otomatis."
-    return f"URL: {final_url}\n\n{_strip_html_readable(html_body)[:12000]}"
+    out = f"URL: {final_url}\n\n{_strip_html_readable(html_body)[:12000]}"
+    _cache_set(cache_key, out)
+    return out
 
 
 def _extract_youtube_id(url: str) -> str | None:
@@ -1043,18 +1147,17 @@ def tool_summarize_video_or_youtube(url: str, focus: str = "") -> str:
         # Audio capped safely under ~3.0 MB WAV (180s @ 8kHz, or 240s @ 6kHz for longer videos)
         sample_rate = 8000 if dur <= 185 else 6000
         max_secs = 180 if sample_rate == 8000 else 240
-        subprocess.run(
-            [ffmpeg_bin, "-y", "-i", ff_input, "-vn", "-t", str(max_secs), "-ar", str(sample_rate), "-ac", "1", str(wav_path)],
-            capture_output=True, timeout=45,
-        )
-        wav_bytes = wav_path.read_bytes() if (wav_path.exists() and wav_path.stat().st_size > 1024) else None
-
-        # Extract up to 4 visual keyframes across the video
         fps_val = min(2.0, 4.0 / max(dur, 2.0))
-        subprocess.run(
-            [ffmpeg_bin, "-y", "-i", ff_input, "-vf", f"fps={fps_val:.5f},scale='min(640,iw)':-2", "-frames:v", "4", "-q:v", "5", frame_pattern],
-            capture_output=True, timeout=30,
-        )
+        with FFMPEG_SEM:
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-i", ff_input, "-vn", "-t", str(max_secs), "-ar", str(sample_rate), "-ac", "1", str(wav_path)],
+                capture_output=True, timeout=45,
+            )
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-i", ff_input, "-vf", f"fps={fps_val:.5f},scale='min(640,iw)':-2", "-frames:v", "4", "-q:v", "5", frame_pattern],
+                capture_output=True, timeout=30,
+            )
+        wav_bytes = wav_path.read_bytes() if (wav_path.exists() and wav_path.stat().st_size > 1024) else None
         frames = []
         for idx in range(1, 5):
             fp = tmp_dir / f"vid_frm_{tag}_{idx}.jpg"
@@ -1213,6 +1316,11 @@ def tool_external_http_probe(target: str, mode: str = "http") -> str:
         return f"Blocked by SSRF guard: {reason}"
 
     m = (mode or "http").strip().lower()
+    cache_key = f"probe:{m}:{url}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     if m in ("ssl_dns", "ssl", "dns", "tls"):
         port = parsed.port or 443
         t0 = time.perf_counter()
@@ -1239,7 +1347,9 @@ def tool_external_http_probe(target: str, mode: str = "http") -> str:
                     ])
         except Exception as exc:
             lines.append(f"TLS/SSL check note: {exc}")
-        return "\n".join(lines)
+        out = "\n".join(lines)
+        _cache_set(cache_key, out)
+        return out
 
     t0 = time.perf_counter()
     opener = urllib.request.build_opener(_SafeRedirectHandler())
@@ -1265,11 +1375,13 @@ def tool_external_http_probe(target: str, mode: str = "http") -> str:
                 preview = _strip_html_readable(text_body)[:5200]
             else:
                 preview = text_body[:5200]
-            return (
+            out = (
                 f"HTTP {resp.status} ({ms} ms) | Final URL: {resp.geturl()}\n"
                 f"Public IPs: {', '.join(ips[:4])} | Server: {server} | Content-Type: {ctype}\n\n"
                 f"{preview}"
             )[:6500]
+            _cache_set(cache_key, out)
+            return out
     except urllib.error.HTTPError as e:
         ms = round((time.perf_counter() - t0) * 1000)
         err_preview = e.read(4096).decode("utf-8", errors="replace")
@@ -1466,10 +1578,14 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "sandbox_exec",
-            "description": "Run a shell command in /home/node/sandbox (hanya untuk coding/CLI/testing — JANGAN dipakai untuk scraping web/X/video).",
+            "description": "Run a shell/Python/Node command in /home/node/sandbox or workspace (dilindungi semaphore RAM & nice; JANGAN dipakai untuk scraping web/X/video).",
             "parameters": {
                 "type": "object",
-                "properties": {"command": {"type": "string"}},
+                "properties": {
+                    "command": {"type": "string", "description": "Perintah bash/python3/node yang akan dijalankan"},
+                    "timeout_sec": {"type": "integer", "description": "Timeout detik (5-120, default 45)"},
+                    "cwd": {"type": "string", "description": "Opsional: 'sandbox' (default) atau path relatif 'workspace/work/oet'"},
+                },
                 "required": ["command"],
             },
         },
@@ -1649,7 +1765,7 @@ def run_single_subagent(chat_id: int, agent_name: str, task_prompt: str) -> str:
         f"[SUB-AGENT EXECUTION RULES]\n"
         f"- Identitas: `{spec['name']}` ({spec['role']}).\n"
         f"- Tool tersedia: {', '.join(sorted(allowed_tools)) or '(none)'}.\n"
-        f"- Bekerjalah fokus hanya pada tugas ini, verifikasi data dengan tool bila tersedia, lalu jawab padat dan akurat dalam Bahasa Indonesia."
+        f"- Efisiensi tinggi: kumpulkan data dalam 1-2 pemanggilan tool terarah (jangan looping berulang), verifikasi fakta nyata, lalu tulis jawaban padat & akurat dalam Bahasa Indonesia."
     )
     messages = [
         {"role": "system", "content": sub_sys_prompt},
@@ -1658,25 +1774,19 @@ def run_single_subagent(chat_id: int, agent_name: str, task_prompt: str) -> str:
     headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
     sub_model = (spec.get("model") or DEFAULT_MODEL).strip()
     seen_calls: dict[str, int] = {}
+    tools_enabled = bool(scoped_schemas)
 
     for step in range(MAX_SUBAGENT_ITERATIONS):
-        payload: dict = {"model": sub_model, "messages": messages, "stream": False}
-        if scoped_schemas:
-            payload["tools"] = scoped_schemas
-            payload["tool_choice"] = "auto"
-
-        resp = None
-        last_err = ""
-        for cand_model in (sub_model, DEFAULT_MODEL):
-            payload["model"] = cand_model
-            try:
-                resp = http_json(f"{ROUTER_BASE}/chat/completions", payload=payload, headers=headers, timeout=120)
-                sub_model = cand_model
-                break
-            except Exception as exc:
-                last_err = str(exc)
+        resp, err_msg, used_model, tools_enabled = _chat_completion_with_failover(
+            sub_model,
+            messages,
+            headers,
+            tools=(scoped_schemas if tools_enabled else None),
+            timeout=65,
+        )
         if resp is None:
-            return f"### Sub-Agent `{spec['name']}` error\nGagal memanggil model ({last_err})."
+            return f"### Sub-Agent `{spec['name']}` error\n{err_msg}"
+        sub_model = used_model
 
         msg_obj = (resp.get("choices") or [{}])[0].get("message", {})
         tool_calls = msg_obj.get("tool_calls") or []
@@ -1772,7 +1882,7 @@ def execute_tool_call(chat_id: int, name: str, args_raw: str, status_msg_id: int
         if name == "git_exec":
             return tool_git_exec(args.get("git_args", ""), args.get("repo_dir", ""))
         if name == "sandbox_exec":
-            return tool_sandbox_exec(args.get("command", ""))
+            return tool_sandbox_exec(args.get("command", ""), int(args.get("timeout_sec", 45) or 45), args.get("cwd", ""))
         if name == "web_search":
             return tool_web_search(args.get("query", ""), int(args.get("max_results", 8) or 8))
         if name == "read_web_or_social":
@@ -1798,7 +1908,7 @@ def execute_tool_call(chat_id: int, name: str, args_raw: str, status_msg_id: int
 
 
 # ---------------------------------------------------------------------------
-# 9Router Agentic Loop (SQLite Soul + Persistent History + Zero Dead-End Synthesis)
+# 9Router Agentic Loop (SQLite Soul + Failover + Zero Dead-End Synthesis)
 # ---------------------------------------------------------------------------
 
 def build_system_prompt() -> str:
@@ -1810,13 +1920,53 @@ def build_system_prompt() -> str:
         "[SUB-AGENT SWARM ROSTER (Panggil paralel lewat `delegate_subagents`)]\n"
         f"{sa_lines}\n\n"
         "[TOOLS & WORKFLOW RULES]\n"
-        "- **Hal Dunia Luar Kompleks / Multi-Sumber:** Gunakan `delegate_subagents` secara PARALEL (mis. gabungkan `web-scout` + `social-pulse` + `media-analyst` + `net-recon`) saat user meminta riset mendalam, komparasi, sentimen komunitas (Reddit/HN/X), atau audit layanan luar!\n"
+        "- **Hal Dunia Luar Kompleks / Multi-Sumber:** Gunakan `delegate_subagents` secara PARALEL (mis. gabungkan `web-scout` + `social-pulse` + `media-analyst` + `net-recon` + `sandbox-coder`) saat user meminta riset mendalam, komparasi, sentimen komunitas, audit domain/API, atau kalkulasi/skrip!\n"
         "- **Video Tunggal / YouTube / X Video / TikTok / .mp4:** Panggil langsung `summarize_video_or_youtube` 1x (lebih cepat). Untuk pertanyaan lanjutan ('rangkum isi videonya'), ambil URL video dari riwayat chat.\n"
         "- **Artikel Web / Berita / X / Reddit Tunggal:** Panggil `read_web_or_social` atau `web_search` secara langsung. Gunakan `external_http_probe` untuk API publik & cek DNS/SSL domain.\n"
+        "- **Komputasi / Automasi Sandbox:** Gunakan `sandbox_exec` (atau delegasikan ke `sandbox-coder`) untuk skrip Python/Node/Bash atau pengujian kode.\n"
         "- **Sub-Agent Custom:** Jika user meminta dibuatkan sub-agent spesialis baru, gunakan `manage_subagents(action='upsert', ...)`.\n"
         "- **DILARANG KERAS** memanggil `sandbox_exec` berulang kali untuk scraping web/tweet/video `.mp4` — gunakan tools riset/sub-agent di atas!\n"
-        "- **Internal OET/RMS & DevOps:** Gunakan `ops_search`, `graphify_tool`, `render_diagram`, `skill_tool`, `soul_memory_tool`, `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec`, `sandbox_exec` (atau delegasikan ke `sre-nomad`, `code-explorer`, `pm-atlassian`)."
+        "- **Internal OET/RMS & DevOps:** Gunakan `ops_search`, `graphify_tool`, `render_diagram`, `skill_tool`, `soul_memory_tool`, `workspace_*`, `jira_api`, `confluence_api`, `gitlab_api`, `git_exec` (atau delegasikan ke `sre-nomad`, `code-explorer`, `pm-atlassian`)."
     )
+
+
+def _chat_completion_with_failover(
+    model: str,
+    messages: list[dict],
+    headers: dict,
+    tools: list[dict] | None = None,
+    timeout: int = 65,
+) -> tuple[dict | None, str, str, bool]:
+    """Call /chat/completions with automatic failover on timeout or 429/502/503/504."""
+    candidates = [model] + [m for m in FAILOVER_MODELS if m != model]
+    tools_enabled = bool(tools)
+    last_err = ""
+
+    for cand in candidates:
+        for _ in range(2):
+            payload: dict = {"model": cand, "messages": messages, "stream": False}
+            if tools_enabled and tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+            try:
+                resp = http_json(f"{ROUTER_BASE}/chat/completions", payload=payload, headers=headers, timeout=timeout)
+                return resp, "", cand, tools_enabled
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="replace")
+                if tools_enabled and e.code in (400, 422):
+                    tools_enabled = False
+                    continue
+                if e.code in (408, 429, 500, 502, 503, 504):
+                    last_err = f"HTTP {e.code} ({cand}): {body[:220]}"
+                    print(f"[failover] {last_err}", flush=True)
+                    break
+                return None, f"9Router HTTP {e.code} ({cand}): {body[:400]}", cand, tools_enabled
+            except Exception as exc:
+                last_err = f"{cand}: {exc}"
+                print(f"[failover] {last_err}", flush=True)
+                break
+
+    return None, f"9Router failover exhausted ({last_err[:320]})", model, tools_enabled
 
 
 def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers: dict, system_prompt: str | None = None) -> str:
@@ -1827,21 +1977,11 @@ def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers:
         "berikan jawaban/rangkuman akhir yang lengkap, akurat, dan terstruktur dalam Bahasa Indonesia sekarang."
     )
     attempt_msgs = messages_to_send + [{"role": "user", "content": synth_instruction}]
-    try:
-        resp = http_json(
-            f"{ROUTER_BASE}/chat/completions",
-            payload={"model": model, "messages": attempt_msgs, "stream": False},
-            headers=headers,
-            timeout=180,
-        )
+    resp, _, _, _ = _chat_completion_with_failover(model, attempt_msgs, headers, tools=None, timeout=65)
+    if resp is not None:
         txt = ((resp.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
         if txt:
             return txt
-    except urllib.error.HTTPError:
-        # Provider rejected orphan tool_call history without `tools` schema; flatten collected tool outputs
-        pass
-    except Exception:
-        pass
 
     collected = []
     for m in messages_to_send:
@@ -1853,22 +1993,20 @@ def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers:
         f"Data yang sudah dikumpulkan:\n" + "\n---\n".join(collected[-6:]) + f"\n\n{synth_instruction}"
     )
     sys_msg = system_prompt or build_system_prompt()
-    try:
-        resp2 = http_json(
-            f"{ROUTER_BASE}/chat/completions",
-            payload={"model": model, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": flat_prompt}], "stream": False},
-            headers=headers,
-            timeout=180,
-        )
+    resp2, err2, _, _ = _chat_completion_with_failover(
+        model,
+        [{"role": "system", "content": sys_msg}, {"role": "user", "content": flat_prompt}],
+        headers,
+        tools=None,
+        timeout=65,
+    )
+    if resp2 is not None:
         txt2 = ((resp2.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
         if txt2:
             return txt2
-    except Exception as exc2:
-        if collected:
-            return f"Berikut data yang berhasil dikumpulkan (kendala sintesis akhir: {exc2}):\n\n" + collected[-1][:3400]
-        return f"9Router error saat menyusun jawaban ({model}): {exc2}"
-
-    return collected[-1][:3500] if collected else "(Model tidak mengembalikan teks jawaban.)"
+    if collected:
+        return f"Berikut data yang berhasil dikumpulkan (kendala sintesis akhir: {err2}):\n\n" + collected[-1][:3400]
+    return err2 or "(Model tidak mengembalikan teks jawaban.)"
 
 
 def ask_9router(chat_id: int, user_content, history_summary: str | None = None, status_msg_id: int | None = None, enable_tools: bool = True) -> str:
@@ -1883,27 +2021,23 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
     headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
     use_tools = enable_tools and not isinstance(user_content, list)
     seen_tool_calls: dict[str, int] = {}
+    req_timeout = 120 if isinstance(user_content, list) else 65
+    active_model = model
 
     for step in range(MAX_TOOL_ITERATIONS):
-        payload = {
-            "model": model,
-            "messages": messages_to_send,
-            "stream": False,
-        }
-        if use_tools:
-            payload["tools"] = OPENAI_TOOLS
-            payload["tool_choice"] = "auto"
-
-        try:
-            resp = http_json(f"{ROUTER_BASE}/chat/completions", payload=payload, headers=headers, timeout=180)
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")
-            if use_tools and e.code in (400, 422):
-                use_tools = False
-                continue
-            return f"9Router HTTP {e.code} ({model}): {body[:400]}"
-        except Exception as exc:
-            return f"9Router error ({model}): {exc}"
+        resp, err_msg, used_model, use_tools = _chat_completion_with_failover(
+            active_model,
+            messages_to_send,
+            headers,
+            tools=(OPENAI_TOOLS if use_tools else None),
+            timeout=req_timeout,
+        )
+        if resp is None:
+            return err_msg
+        if used_model != active_model:
+            active_model = used_model
+            if status_msg_id is not None:
+                edit_status_message(chat_id, status_msg_id, f"⚡ Dialihkan cepat ke `{used_model}`...", raw_plain=True)
 
         msg_obj = (resp.get("choices") or [{}])[0].get("message", {})
         tool_calls = msg_obj.get("tool_calls") or []
@@ -1937,13 +2071,13 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                 })
             continue
 
-        reply = (msg_obj.get("content") or "").strip() or _synthesize_without_tools(model, messages_to_send, headers)
+        reply = (msg_obj.get("content") or "").strip() or _synthesize_without_tools(active_model, messages_to_send, headers)
         brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
         return reply
 
     if status_msg_id is not None:
         edit_status_message(chat_id, status_msg_id, "🧠 Menyusun rangkuman akhir dari seluruh data...", raw_plain=True)
-    reply = _synthesize_without_tools(model, messages_to_send, headers)
+    reply = _synthesize_without_tools(active_model, messages_to_send, headers)
     brain_db.append_chat_message(chat_id, "assistant", reply, db_path=DB_PATH)
     return reply
 
@@ -2015,21 +2149,21 @@ def _process_video_ffmpeg(raw: bytes, ext: str = "mp4") -> tuple[list[bytes], by
             dur = 8.0
 
         fps_val = min(4.0, 4.0 / max(dur, 1.0))
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(in_path), "-vf", f"fps={fps_val:.4f},scale='min(640,iw)':-2", "-frames:v", "4", "-q:v", "5", frame_pattern],
-            capture_output=True, timeout=20,
-        )
+        with FFMPEG_SEM:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(in_path), "-vf", f"fps={fps_val:.4f},scale='min(640,iw)':-2", "-frames:v", "4", "-q:v", "5", frame_pattern],
+                capture_output=True, timeout=20,
+            )
+            # Extract up to 180s mono 8kHz WAV audio if video has an audio track (~2.88 MB max)
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(in_path), "-vn", "-t", "180", "-ar", "8000", "-ac", "1", str(wav_path)],
+                capture_output=True, timeout=35,
+            )
         frames = []
         for idx in range(1, 5):
             fp = tmp_dir / f"tg_frm_{tag}_{idx}.jpg"
             if fp.exists() and fp.stat().st_size > 0:
                 frames.append(fp.read_bytes())
-
-        # Extract up to 180s mono 8kHz WAV audio if video has an audio track (~2.88 MB max)
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(in_path), "-vn", "-t", "180", "-ar", "8000", "-ac", "1", str(wav_path)],
-            capture_output=True, timeout=35,
-        )
         wav_bytes = wav_path.read_bytes() if (wav_path.exists() and wav_path.stat().st_size > 1024) else None
         return frames, wav_bytes, dur
     finally:
@@ -2335,9 +2469,9 @@ def handle_message(msg: dict) -> None:
             f"- `/fast` — `worker-fast` *(Neon Medium + Hydrogen)*\n"
             f"- `/planner` — `frontier-planner` *(Claude 5.5 + Carbon `87.3 tok/s`)*\n"
             f"- `/turbo` — `ag/gemini-4-hydrogen-low` *(`21.9 tok/s`)*\n"
-            f"- `/bench` | `/keepalive` — tes 9Router & status Render 24/7 ping\n\n"
+            f"- `/bench` | `/keepalive` | `/health` — benchmark, keep-alive & RAM/uptime\n\n"
             f"**Sub-Agent Swarm & Dunia Luar:**\n"
-            f"- `/agents` — lihat semua sub-agent (`web-scout`, `media-analyst`, `social-pulse`, `net-recon`, `sre-nomad`, `code-explorer`, `pm-atlassian`)\n"
+            f"- `/agents` — lihat semua sub-agent (`web-scout`, `media-analyst`, `social-pulse`, `net-recon`, `sandbox-coder`, `sre-nomad`, `code-explorer`, `pm-atlassian`)\n"
             f"- `/agent <nama> <tugas>` — panggil sub-agent spesifik secara langsung\n"
             f"- `/swarm <tugas>` — kerahkan multi sub-agent paralel\n"
             f"- `/rangkum <url>` | `/yt <url>` — rangkum YouTube, video X, TikTok, artikel web\n"
@@ -2382,6 +2516,26 @@ def handle_message(msg: dict) -> None:
 
     if text in ("/mcp", "/brain"):
         show_mcp_status(chat_id)
+        return
+
+    if text in ("/health", "/sys"):
+        h = _get_container_health()
+        ka = h["keepalive"]
+        stats = brain_db.get_brain_stats(DB_PATH)
+        ram_str = (
+            f"Avail `{h['mem_avail_mb']} MB` / Total `{h['mem_total_mb']} MB` (Bot RSS `{h['rss_mb']} MB`)"
+            if h["mem_total_mb"] is not None
+            else "N/A (non-Linux host)"
+        )
+        send_message(
+            chat_id,
+            f"**Health & Runtime Telemetry (`@nomad7bot`):**\n"
+            f"- **Uptime:** `{h['uptime']}`\n"
+            f"- **Container RAM:** {ram_str}\n"
+            f"- **Concurrency Guard:** `SANDBOX_SEM=2` | `FFMPEG_SEM=2` | Active BG Jobs `{h['active_jobs']}`\n"
+            f"- **Keep-Alive (4m edge ping):** OK `{ka['ok']}` | ERR `{ka['err']}` | Last HTTP `{ka['last_code']}` (`{ka['last_ms']} ms`)\n"
+            f"- **SQLite Brain:** `{stats.get('size_mb', 0)} MB` | `{stats.get('subagents', 0)}` Subagents | `{stats.get('skills', 0)}` Skills | `{stats.get('ops_docs', 0)}` Ops Docs",
+        )
         return
 
     if text == "/keepalive":
@@ -2632,6 +2786,13 @@ def main() -> None:
                 msg = upd.get("message")
                 if msg:
                     threading.Thread(target=handle_message, args=(msg,), daemon=True).start()
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                print("[tg-bot] HTTP 409 Conflict (deploy handoff / another instance polling), backing off 6s...", flush=True)
+                time.sleep(6)
+            else:
+                print(f"[tg-bot] Poll HTTP {e.code}: {e}", flush=True)
+                time.sleep(5)
         except Exception as exc:
             print(f"[tg-bot] Poll error: {exc}", flush=True)
             time.sleep(5)
