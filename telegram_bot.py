@@ -2346,7 +2346,58 @@ def _synthesize_without_tools(model: str, messages_to_send: list[dict], headers:
     return err2 or "(Model tidak mengembalikan teks jawaban.)"
 
 
-def ask_9router(chat_id: int, user_content, history_summary: str | None = None, status_msg_id: int | None = None, enable_tools: bool = True) -> str:
+class _StatusTracker:
+    """Live 5s heartbeat progress updater so Telegram never looks stuck/frozen."""
+
+    def __init__(self, chat_id: int, msg_id: int | None, initial_phase: str = "⏳ Memproses..."):
+        self.chat_id = chat_id
+        self.msg_id = msg_id
+        self.t0 = time.perf_counter()
+        self._lock = threading.Lock()
+        self._phase = initial_phase
+        self._last_sent = ""
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        if msg_id is not None:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def set_phase(self, phase: str, immediate: bool = True) -> None:
+        with self._lock:
+            self._phase = phase
+        if immediate and self.msg_id is not None and not self._stop.is_set():
+            self._push()
+
+    def _push(self) -> None:
+        if self.msg_id is None or self._stop.is_set():
+            return
+        with self._lock:
+            phase = self._phase
+        elapsed = int(time.perf_counter() - self.t0)
+        text = f"{phase} · ⏱ {elapsed}s" if elapsed >= 3 else phase
+        if text != self._last_sent:
+            self._last_sent = text
+            try:
+                edit_status_message(self.chat_id, self.msg_id, text, raw_plain=True)
+            except Exception:
+                pass
+
+    def _loop(self) -> None:
+        while not self._stop.wait(5.0):
+            self._push()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+def ask_9router(
+    chat_id: int,
+    user_content,
+    history_summary: str | None = None,
+    status_msg_id: int | None = None,
+    enable_tools: bool = True,
+    tracker: _StatusTracker | None = None,
+) -> str:
     t_req_start = time.perf_counter()
     model = brain_db.get_chat_model(chat_id, DEFAULT_MODEL, db_path=DB_PATH)
     history = brain_db.load_chat_history(chat_id, limit=MAX_HISTORY, db_path=DB_PATH)
@@ -2354,7 +2405,12 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
     brain_db.extract_and_update_working_memory(chat_id, user_text_for_intent, db_path=DB_PATH)
     wm_dict = brain_db.get_working_memory(chat_id, db_path=DB_PATH)
     passive_intel, passive_tags = _run_passive_skills(chat_id, user_text_for_intent, wm_dict) if enable_tools else ("", [])
-    if passive_tags and status_msg_id is not None:
+    if tracker is not None:
+        if passive_tags:
+            tracker.set_phase(f"⚡ Passive({', '.join(passive_tags)}) → 🧠 Menunggu `{model}`...")
+        else:
+            tracker.set_phase(f"🧠 Menunggu jawaban `{model}`...")
+    elif passive_tags and status_msg_id is not None:
         elapsed = round(time.perf_counter() - t_req_start, 1)
         edit_status_message(chat_id, status_msg_id, f"⚡ [{elapsed}s] Passive Skills: `{', '.join(passive_tags)}` — menyusun analisis...", raw_plain=True)
     wm_dict = brain_db.get_working_memory(chat_id, db_path=DB_PATH)
@@ -2374,7 +2430,7 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
     headers = {"Authorization": f"Bearer {ROUTER_API_KEY}"} if ROUTER_API_KEY else {}
     use_tools = enable_tools and not isinstance(user_content, list)
     seen_tool_calls: dict[str, int] = {}
-    req_timeout = 120 if isinstance(user_content, list) else 65
+    req_timeout = 75 if isinstance(user_content, list) else 45
     active_model = model
     tool_count = 0
     tool_nudge_used = False
@@ -2424,9 +2480,11 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
                         f"Gunakan hasil sebelumnya yang sudah ada di konteks dan langsung jawab user."
                     )
                 else:
-                    if status_msg_id is not None:
+                    label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
+                    if tracker is not None:
+                        tracker.set_phase(f"⏳ [Step {step + 1}] {label}")
+                    elif status_msg_id is not None:
                         elapsed = round(time.perf_counter() - t_req_start, 1)
-                        label = TOOL_STATUS_LABELS.get(tname, f"⚙️ Menjalankan {tname}...")
                         edit_status_message(chat_id, status_msg_id, f"⏳ [Step {step + 1} · {elapsed}s] {label}", raw_plain=True)
                     result_str = execute_tool_call(chat_id, tname, targs, status_msg_id=status_msg_id)
                     brain_db.extract_and_update_working_memory(chat_id, f"{targs}\n{result_str[:3000]}", db_path=DB_PATH)
@@ -2447,7 +2505,9 @@ def ask_9router(chat_id: int, user_content, history_summary: str | None = None, 
             and (_LAZY_REFUSAL_RE.search(reply) or (not any(t in ("gitlab", "jira", "nocodb") for t in passive_tags) and _INSPECT_INTENT_RE.search(user_text_for_intent) and len(reply) < 260))
         ):
             tool_nudge_used = True
-            if status_msg_id is not None:
+            if tracker is not None:
+                tracker.set_phase("🔄 Mengambil data nyata via tool...")
+            elif status_msg_id is not None:
                 elapsed = round(time.perf_counter() - t_req_start, 1)
                 edit_status_message(chat_id, status_msg_id, f"🔄 [{elapsed}s] Mengambil data nyata via tool...", raw_plain=True)
             messages_to_send.append({"role": "assistant", "content": reply})
@@ -2525,6 +2585,104 @@ def _extract_pdf_text(raw: bytes) -> str:
         if txt:
             pages.append(f"--- Page {idx} ---\n{txt}")
     return f"PDF Total Pages: {len(reader.pages)}\n" + "\n".join(pages)[:55000]
+
+
+def _extract_pptx_text(raw: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        slide_names = sorted(
+            [n for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)],
+            key=lambda s: int(re.search(r"slide(\d+)\.xml$", s).group(1)),
+        )
+        slides_out = []
+        for idx, sname in enumerate(slide_names[:50], start=1):
+            root = ET.fromstring(zf.read(sname))
+            texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
+            if texts:
+                slides_out.append(f"--- Slide {idx} ---\n" + " ".join(texts))
+    return f"PPTX Total Slides: {len(slide_names)}\n" + "\n\n".join(slides_out)[:24000]
+
+
+def _extract_zip_bundle(raw: bytes, fname: str, saved_path: Path) -> tuple[str, dict]:
+    """Safely unzip into sandbox and extract high-signal text from slides, docs, and source files (<0.5s)."""
+    extract_dir = SANDBOX_DIR / f"{Path(fname).stem[:40]}_unzipped"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    ignore_parts = {"node_modules", ".git", "__macosx", ".next", "dist", "build", "vendor", ".venv", "__pycache__"}
+    code_exts = {".md", ".txt", ".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".py", ".go", ".json", ".yaml", ".yml", ".sql", ".hcl"}
+
+    file_list: list[str] = []
+    extracted_sections: list[str] = []
+    total_extracted_chars = 0
+    total_unpacked_bytes = 0
+    counts = {"files": 0, "pptx": 0, "pdf": 0, "docx": 0, "code": 0}
+
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        infos = [zi for zi in zf.infolist() if not zi.is_dir()]
+        # Prioritize presentations/docs/README/index first
+        def _prio(zi: zipfile.ZipInfo) -> tuple[int, int]:
+            low = zi.filename.lower()
+            if low.endswith((".pptx", ".pdf", ".docx")):
+                return (0, zi.file_size)
+            if Path(low).name in ("readme.md", "index.html", "package.json", "app.tsx", "app.jsx", "main.go", "main.py"):
+                return (1, zi.file_size)
+            return (2, zi.file_size)
+
+        for zi in sorted(infos, key=_prio):
+            parts = [p for p in Path(zi.filename).parts if p not in ("", ".")]
+            if not parts or any(p.lower() in ignore_parts for p in parts) or ".." in parts:
+                continue
+            counts["files"] += 1
+            file_list.append(f"{zi.filename} ({zi.file_size}B)")
+
+            # Unpack safely into sandbox (cap 20MB total)
+            if total_unpacked_bytes + zi.file_size <= 20 * 1024 * 1024:
+                try:
+                    data = zf.read(zi.filename)
+                    total_unpacked_bytes += len(data)
+                    out_p = (extract_dir / Path(*parts)).resolve()
+                    if str(out_p).startswith(str(extract_dir.resolve())):
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        out_p.write_bytes(data)
+                except Exception:
+                    data = b""
+            else:
+                data = b""
+
+            if not data or total_extracted_chars >= 22000:
+                continue
+
+            ext = Path(zi.filename).suffix.lower()
+            snippet = ""
+            try:
+                if ext == ".pptx":
+                    snippet = _extract_pptx_text(data)[:8000]
+                    counts["pptx"] += 1
+                elif ext == ".pdf":
+                    snippet = _extract_pdf_text(data)[:6000]
+                    counts["pdf"] += 1
+                elif ext == ".docx":
+                    snippet = _extract_docx_text(data)[:6000]
+                    counts["docx"] += 1
+                elif ext in code_exts and len(data) <= 200_000:
+                    snippet = data.decode("utf-8", errors="replace")[:3500]
+                    counts["code"] += 1
+            except Exception as exc:
+                snippet = f"(gagal ekstrak: {exc})"
+
+            if snippet:
+                block = f"=== FILE: {zi.filename} ===\n{snippet}"
+                extracted_sections.append(block)
+                total_extracted_chars += len(block)
+
+    tree_txt = "\n".join(f"- {f}" for f in file_list[:60])
+    if len(file_list) > 60:
+        tree_txt += f"\n... (+{len(file_list) - 60} file lainnya)"
+
+    body = (
+        f"[ZIP ARCHIVE EXTRACTED: `{fname}` -> `{extract_dir}` | Total {counts['files']} file]\n"
+        f"Struktur file:\n{tree_txt}\n\n"
+        + "\n\n".join(extracted_sections)
+    )[:24000]
+    return body, counts
 
 
 def _process_video_ffmpeg(raw: bytes, ext: str = "mp4") -> tuple[list[bytes], bytes | None, float]:
@@ -2679,6 +2837,24 @@ def build_multimodal_input(msg: dict) -> tuple[object, str, bool]:
             return (
                 f"{prompt_text}\n\nIsi XLSX `{fname}` (tersimpan di `{saved_path}`):\n```\n{extracted}\n```",
                 f"[XLSX: {fname} saved to {saved_path}] {prompt_text}",
+                True,
+            )
+
+        if ext == ".pptx":
+            extracted = _extract_pptx_text(raw)
+            prompt_text = caption or f"Review, nilai, dan berikan masukan revisi untuk presentasi `{fname}` ini."
+            return (
+                f"{prompt_text}\n\nIsi PPTX `{fname}` (tersimpan di `{saved_path}`):\n```\n{extracted}\n```",
+                f"[PPTX: {fname} saved to {saved_path}] {prompt_text}",
+                True,
+            )
+
+        if ext == ".zip" or mime in ("application/zip", "application/x-zip-compressed"):
+            extracted, counts = _extract_zip_bundle(raw, fname, saved_path)
+            prompt_text = caption or f"Buka, analisa, nilai kualitas, dan berikan saran perbaikan/revisi konkret untuk isi arsip `{fname}` ini."
+            return (
+                f"{prompt_text}\n\n{extracted}",
+                f"[ZIP: {fname} ({counts['files']} files, {counts['pptx']} pptx, {counts['code']} code) saved to {saved_path}] {prompt_text}",
                 True,
             )
 
@@ -3174,28 +3350,33 @@ def handle_message(msg: dict) -> None:
 
     # Multimodal or Agentic Text Chat
     status_msg_id = send_message(chat_id, "⏳ Memproses...", raw_plain=True)
+    tracker = _StatusTracker(chat_id, status_msg_id, initial_phase="⏳ Memproses...")
     stop_typing = threading.Event()
     t_type = threading.Thread(target=keep_typing, args=(chat_id, stop_typing), daemon=True)
     t_type.start()
     try:
         has_media = any(msg.get(k) for k in ("photo", "document", "voice", "audio", "video", "video_note", "animation"))
         if has_media:
-            edit_status_message(chat_id, status_msg_id, "📎 Memproses media (optimasi cepat)...", raw_plain=True)
+            doc_name = (msg.get("document") or {}).get("file_name") or "media"
+            tracker.set_phase(f"📥 Mengunduh & mengekstrak `{doc_name}`...")
             user_content, summary, tools_flag = build_multimodal_input(msg)
             if user_content is None:
+                tracker.stop()
                 edit_status_message(chat_id, status_msg_id, "Media tidak dikenali.", raw_plain=True)
                 return
             if reply_prefix and isinstance(user_content, list) and user_content and user_content[0].get("type") == "text":
                 user_content[0]["text"] = reply_prefix + user_content[0]["text"]
-            reply = ask_9router(chat_id, user_content, history_summary=summary, status_msg_id=status_msg_id, enable_tools=tools_flag)
+            tracker.set_phase(f"📦 `{doc_name}` diekstrak → 🧠 Menganalisis...")
+            reply = ask_9router(chat_id, user_content, history_summary=summary, status_msg_id=status_msg_id, enable_tools=tools_flag, tracker=tracker)
         elif text:
             effective_text = f"{reply_prefix}Pesan user sekarang:\n{text}" if reply_prefix else text
-            reply = ask_9router(chat_id, effective_text, history_summary=text, status_msg_id=status_msg_id, enable_tools=True)
+            reply = ask_9router(chat_id, effective_text, history_summary=text, status_msg_id=status_msg_id, enable_tools=True, tracker=tracker)
         else:
             return
     except Exception as exc:
         reply = f"Error memproses media/pesan: `{exc}`"
     finally:
+        tracker.stop()
         stop_typing.set()
 
     edit_status_message(chat_id, status_msg_id, reply)
